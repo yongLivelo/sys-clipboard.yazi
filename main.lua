@@ -1,0 +1,629 @@
+--- @since 25.12.29
+
+---@class ClipboardJobArgs
+---@field action string
+
+---@class ClipboardJob
+---@field args ClipboardJobArgs
+
+---@class ClipboardRunCommandOpts
+---@field capture_output? boolean
+---@field stdout? Stdio
+---@field stderr? Stdio
+---@field allow_failure? boolean
+
+---@alias ClipboardDisplayServer "x11"|"wayland"|"unknown"
+---@alias ClipboardConflictChoice "overwrite"|"rename"|"skip"
+
+---@param state table
+---@return string[]
+local get_yanked_paths = ya.sync(function(state)
+	local paths = {}
+	for _, v in pairs(cx.yanked) do
+		local url = v.url or v
+		local spec = url.spec or url
+		ya.dbg("Clipboard", "check yanked", {
+			path = tostring(url.path),
+			is_regular = spec.is_regular,
+			is_search = spec.is_search,
+			has_spec = not not url.spec,
+		})
+		if spec.is_regular or spec.is_search then
+			table.insert(paths, tostring(url.path))
+		end
+	end
+	return paths
+end)
+
+---@param state table
+---@return string
+local get_cwd = ya.sync(function(state)
+	return tostring(cx.active.current.cwd)
+end)
+
+local M = {}
+
+-- The clipboard commands of each display server: copy (sh, file URIs as "$@"), paste of file URIs,
+-- the list of offered types, and an image of type "$1" to stdout.
+local BACKENDS = {
+	wayland = {
+		copy = [[printf '%s\r\n' "$@" | wl-copy -t text/uri-list]],
+		paste = { "wl-paste", { "-t", "text/uri-list" } },
+		types = { "wl-paste", { "--list-types" } },
+		image = [[wl-paste -t "$1"]],
+	},
+	x11 = {
+		copy = [[printf '%s\r\n' "$@" | xclip -i -selection clipboard -t text/uri-list]],
+		paste = { "xclip", { "-o", "-selection", "clipboard", "-t", "text/uri-list" } },
+		types = { "xclip", { "-selection", "clipboard", "-t", "TARGETS", "-o" } },
+		image = [[xclip -o -selection clipboard -t "$1"]],
+	},
+}
+
+---@param job ClipboardJob
+---@return nil
+function M:entry(job)
+	ya.dbg("Clipboard", "args", job.args)
+
+	if job.args.action == "copy" then
+		return self:copy()
+	elseif job.args.action == "paste" then
+		return self:paste()
+	else
+		return self:notify_error("Unknown action: " .. tostring(job.args.action))
+	end
+end
+
+---@return nil
+-- Linux only (Wayland or X11); upstream's macOS and Windows paths were dropped from this copy.
+function M:copy()
+	local display_server = self:linux_display_server()
+	ya.dbg("Clipboard", "display_server", display_server)
+
+	local paths = get_yanked_paths()
+	ya.dbg("Clipboard", "files", paths)
+	if #paths == 0 then
+		return self:notify_error("No files to copy")
+	end
+
+	local backend = BACKENDS[display_server]
+	if not backend then
+		return ya.dbg("Clipboard", "Unknown display server detected") -- no clipboard to copy to
+	end
+
+	local sh_args = { "-c", backend.copy, "--" }
+	for _, p in ipairs(paths) do
+		table.insert(sh_args, self:path_to_file_uri(p))
+	end
+
+	-- On Wayland, wl-copy forks to background but keeps stderr open,
+	-- causing output() to block until the forked process exits. Command:output()
+	-- always pipes stdout/stderr, so use spawn()/wait() instead.
+	local run_opts = nil
+	if display_server == "wayland" then
+		run_opts = {
+			capture_output = false,
+			stdout = Command.NULL,
+			stderr = Command.NULL,
+		}
+	end
+	local _, err = self:run_command("sh", sh_args, run_opts)
+	if err then
+		return self:notify_error(err)
+	end
+end
+
+---@return ClipboardDisplayServer
+function M:linux_display_server()
+	local xdg_session_type = os.getenv("XDG_SESSION_TYPE")
+	if xdg_session_type == "wayland" or xdg_session_type == "x11" then
+		return xdg_session_type
+	end
+	if os.getenv("WAYLAND_DISPLAY") then
+		return "wayland"
+	end
+	if os.getenv("DISPLAY") then
+		return "x11"
+	end
+
+	return "unknown"
+end
+
+---@param program string
+---@param args? string|string[]
+---@param opts? ClipboardRunCommandOpts
+---@return Output? output
+---@return string? err
+function M:run_command(program, args, opts)
+	opts = opts or {}
+	local cmd = Command(program)
+	if args then
+		cmd = cmd:arg(args)
+	end
+
+	local output, err
+	if opts.capture_output == false then
+		if opts.stdout then
+			cmd = cmd:stdout(opts.stdout)
+		end
+		if opts.stderr then
+			cmd = cmd:stderr(opts.stderr)
+		end
+
+		local child
+		child, err = cmd:spawn()
+		if not err then
+			local status
+			status, err = child:wait()
+			if not err then
+				output = { status = status, stdout = "", stderr = "" }
+			end
+		end
+	else
+		output, err = cmd:output()
+	end
+
+	if err then
+		ya.err("Clipboard", program .. " failed", err)
+		return nil, "Run command failed: " .. tostring(err)
+	end
+
+	local status = output and output.status
+	if status and status.success then
+		return output, nil
+	end
+	if opts.allow_failure then
+		return output, nil
+	end
+	if output then
+		ya.err("Clipboard", program .. " failed", status and status.code, output.stdout, output.stderr)
+	end
+	return nil, "Run command failed: " .. program .. " exited with code " .. tostring(status and status.code)
+end
+
+---@return nil
+function M:paste()
+	local paths, err = self:paste_linux()
+	if err == "Unknown display server" then
+		return -- no clipboard to paste from
+	end
+	if err then
+		return self:notify_error("Paste failed: " .. err)
+	end
+	if not paths or #paths == 0 then
+		return self:paste_image()
+	end
+
+	ya.dbg("Clipboard", "paste paths", paths)
+
+	local cwd_url = Url(get_cwd())
+	local copied = 0
+	local skipped = 0
+	local created_paths = {}
+	local errors = {}
+	local kept = {} -- pasted fine, but the replaced file couldn't go to the trash
+	local replaced = {} -- overwritten originals now in the trash, so undo can put them back
+	local apply_all = nil
+	for _, src in ipairs(paths) do
+		-- a folder can come as ".../dir/": drop the slash before taking the name
+		-- compared as written (symlinked paths aren't resolved)
+		local source = src:gsub("/+$", "")
+		local name = source:match("[^/]+$")
+		if name then
+			local dest_url = cwd_url:join(name)
+			local dest = tostring(dest_url)
+
+			local existing = fs.cha(dest_url)
+			local backup = nil
+			if dest:sub(1, #source + 1) == source .. "/" then
+				-- inside itself: the copy would land inside the folder being copied
+				table.insert(errors, name .. ": can't paste a folder into itself")
+				goto continue
+			elseif dest == source then
+				-- pasted where it came from: keep both, as "name (1)" (overwrite would move the source away)
+				dest = self:unique_name(cwd_url, name)
+				dest_url = Url(dest)
+			elseif existing then
+				local choice = apply_all
+				if not choice then
+					choice, apply_all = self:ask_conflict(name, #paths > 1)
+				end
+				if choice == "skip" then
+					skipped = skipped + 1
+					goto continue
+				elseif choice == "rename" then
+					dest = self:unique_name(cwd_url, name)
+					dest_url = Url(dest)
+				elseif choice == "overwrite" then
+					local mv_err
+					backup, mv_err = self:move_aside(dest)
+					if not backup then
+						table.insert(errors, name .. ": cannot overwrite: " .. tostring(mv_err))
+						goto continue
+					end
+				end
+			end
+
+			local ok, copy_err = self:copy_path(src, dest)
+			if ok then
+				copied = copied + 1
+				table.insert(created_paths, dest)
+				local note = backup and self:trash_backup(backup)
+				if note then
+					table.insert(kept, name .. ": " .. note)
+				elseif backup then
+					table.insert(replaced, dest .. "\t" .. backup)
+				end
+			else
+				local msg = tostring(copy_err)
+				if backup then
+					msg = msg .. self:restore(backup, dest)
+				end
+				ya.err("Clipboard", "copy failed", src, msg)
+				table.insert(errors, name .. ": " .. msg)
+			end
+			::continue::
+		end
+	end
+
+	if #created_paths > 0 then
+		self:record_paste(created_paths, replaced)
+	end
+
+	if copied > 0 or skipped > 0 then
+		local parts = {}
+		if copied > 0 then
+			table.insert(parts, "Pasted " .. copied .. " file(s)")
+		end
+		if skipped > 0 then
+			table.insert(parts, "Skipped " .. skipped .. " file(s)")
+		end
+		ya.notify({
+			title = "Clipboard",
+			content = table.concat(parts, ", "),
+			timeout = 3,
+			level = "info",
+		})
+	end
+	if #kept > 0 then
+		self:notify_warn(table.concat(kept, "\n"))
+	end
+	if #errors > 0 then
+		self:notify_error("Failed to paste:\n" .. table.concat(errors, "\n"))
+	end
+end
+
+---@param name string
+---@param multiple boolean
+---@return ClipboardConflictChoice choice
+---@return ClipboardConflictChoice? apply_all
+function M:ask_conflict(name, multiple)
+	local prompt = name .. " exists: (o)verwrite (r)ename (s)kip"
+	if multiple then
+		prompt = prompt .. " (O/R/S=apply to all)"
+	end
+	local value, event = ya.input({
+		title = prompt,
+		pos = { "center", w = #prompt + 4 },
+	})
+	if event ~= 1 or not value or value == "" then
+		return "skip", nil
+	end
+	local typed = value:sub(1, 1)
+	local c = typed:lower() -- a capital with one file still means that choice, not skip
+	local apply_all = nil
+	if multiple and typed ~= c then
+		if c == "o" then
+			apply_all = "overwrite"
+		elseif c == "r" then
+			apply_all = "rename"
+		elseif c == "s" then
+			apply_all = "skip"
+		end
+	end
+	if c == "o" then
+		return "overwrite", apply_all
+	elseif c == "r" then
+		return "rename", apply_all
+	else
+		return "skip", apply_all
+	end
+end
+
+---@param cwd_url Url
+---@param name string
+---@return string
+function M:unique_name(cwd_url, name)
+	local base, ext = name:match("^(.+)(%.[^.]+)$")
+	if not base then
+		base = name
+		ext = ""
+	end
+	local i = 1
+	while true do
+		local candidate = base .. " (" .. i .. ")" .. ext
+		local candidate_url = cwd_url:join(candidate)
+		if not fs.cha(candidate_url) then
+			return tostring(candidate_url)
+		end
+		i = i + 1
+	end
+end
+
+---@param path string
+function M:remove_path(path)
+	-- one of the two fails harmlessly: the path is either a file (or link) or a folder
+	fs.remove("file", Url(path))
+	fs.remove("dir_all", Url(path))
+end
+
+-- Move an existing dest aside before overwriting it, so a failed write can put it back.
+---@param dest string
+---@return string? backup
+---@return string? err
+function M:move_aside(dest)
+	local backup = dest .. ".yazi-overwrite-bak"
+	local n = 0
+	while fs.cha(Url(backup)) do
+		n = n + 1
+		backup = dest .. ".yazi-overwrite-bak-" .. tostring(n)
+	end
+	-- no-clobber move; also fail if source still exists (mv -n exits 0 on some systems)
+	local out = Command("sh"):arg({
+		"-c",
+		'[ ! -e "$1" ] && [ ! -L "$1" ] && mv -- "$2" "$1" && [ ! -e "$2" ] && [ ! -L "$2" ]',
+		"sh",
+		backup,
+		dest,
+	}):output()
+	if out and out.status and out.status.success then
+		return backup, nil
+	end
+	return nil, (out and out.stderr ~= "" and out.stderr) or "move failed"
+end
+
+-- The overwritten original goes to the trash, not away for good: undo of the paste only trashes the
+-- copy. Returns nil when trashed, else a note saying where the original was kept.
+---@param backup string
+---@return string?
+function M:trash_backup(backup)
+	local out = Command("gio"):arg({ "trash", "--", backup }):output()
+	if out and out.status and out.status.success then
+		return nil
+	end
+	return "couldn't trash the replaced file, kept it at " .. backup
+end
+
+-- Put the original back after a failed write. The write may have left a partial file or folder at
+-- dest: remove it first, since a rename can't replace a non-empty folder (and mv would move the
+-- backup inside it). Returns "" when restored, else a note saying where the original is.
+---@param backup string
+---@param dest string
+---@return string
+function M:restore(backup, dest)
+	self:remove_path(dest)
+	if os.rename(backup, dest) then
+		return ""
+	end
+	return " (original left at " .. backup .. ")"
+end
+
+-- Shell prefix for writing a new path "$2": refuse anything already there (a dangling symlink too),
+-- so a failed write can safely remove what it left behind.
+local NEW_PATH_ONLY = 'if [ -e "$2" ] || [ -L "$2" ]; then echo "$2 already exists" >&2; exit 1; fi; '
+
+-- cp -a copies symlinks inside a folder as links (never follows one into a loop or a huge tree) and
+-- keeps permissions and times; -H follows the yanked path itself, so a yanked symlink (stow's are
+-- relative, ../../dotfiles/...) is copied as what it points to, not as a link that points nowhere
+-- from its new folder. A copy that fails partway removes its partial result.
+---@param src string
+---@param dest string
+---@return boolean ok
+---@return string? err
+function M:copy_path(src, dest)
+	local out, err =
+		Command("sh")
+			:arg({ "-c", NEW_PATH_ONLY .. 'cp -a -H -- "$1" "$2" || { rm -rf -- "$2"; exit 1; }', "sh", src, dest })
+			:output()
+	if err then
+		return false, tostring(err)
+	end
+	if out.status.success then
+		return true, nil
+	end
+	local detail = (out.stderr or ""):gsub("%s+$", "")
+	return false, detail ~= "" and detail or "copy failed"
+end
+
+---@return string[]? paths
+---@return string? err
+function M:paste_linux()
+	local backend = BACKENDS[self:linux_display_server()]
+	if not backend then
+		return nil, "Unknown display server"
+	end
+	local output, err = self:run_command(backend.paste[1], backend.paste[2], { allow_failure = true })
+	if err then
+		return nil, err
+	end
+	if not (output and output.status.success) then
+		return {}, nil
+	end
+	return self:parse_uri_list(output.stdout), nil
+end
+
+---@param text? string
+---@return string[]
+function M:parse_uri_list(text)
+	if not text or text == "" then
+		return {}
+	end
+	local paths = {}
+	for line in text:gmatch("[^\r\n]+") do
+		if line:sub(1, 1) ~= "#" then
+			local path = line:match("^file://[^/]*(/.+)")
+			if path then
+				path = path:gsub("%%(%x%x)", function(hex)
+					return string.char(tonumber(hex, 16))
+				end)
+				table.insert(paths, path)
+			end
+		end
+	end
+	return paths
+end
+
+---@param path string
+---@return string
+function M:path_to_file_uri(path)
+	local encoded = path:gsub("([^A-Za-z0-9/_.~-])", function(c)
+		return string.format("%%%02X", string.byte(c))
+	end)
+	return "file://" .. encoded
+end
+
+local IMAGE_MIME_EXTS = {
+	{ mime = "image/png", ext = "png" },
+	{ mime = "image/jpeg", ext = "jpg" },
+	{ mime = "image/jpg", ext = "jpg" },
+	{ mime = "image/webp", ext = "webp" },
+	{ mime = "image/gif", ext = "gif" },
+	{ mime = "image/bmp", ext = "bmp" },
+	{ mime = "image/tiff", ext = "tiff" },
+}
+
+---@param targets_text string
+---@return string? mime
+---@return string? ext
+function M:match_image_mime(targets_text)
+	for _, entry in ipairs(IMAGE_MIME_EXTS) do
+		for line in targets_text:gmatch("[^\r\n]+") do
+			if line:gsub("^%s+", ""):gsub("%s+$", "") == entry.mime then
+				return entry.mime, entry.ext
+			end
+		end
+	end
+	return nil, nil
+end
+
+---@return string? backend
+---@return string? mime
+---@return string? ext
+function M:detect_clipboard_image()
+	local ds = self:linux_display_server()
+	local backend = BACKENDS[ds]
+	if backend then
+		local out = self:run_command(backend.types[1], backend.types[2], { allow_failure = true })
+		if out and out.status and out.status.success then
+			local mime, ext = self:match_image_mime(out.stdout or "")
+			if mime then
+				return ds, mime, ext
+			end
+		end
+	end
+	return nil, nil, nil
+end
+
+---@param backend string
+---@param mime string
+---@param dest string
+---@return boolean ok
+---@return string? err
+function M:save_clipboard_image(backend, mime, dest)
+	local b = BACKENDS[backend]
+	if not b then
+		return false, "Unsupported image paste backend"
+	end
+	local cmd_str = NEW_PATH_ONLY .. b.image .. [[ > "$2" || { rm -f -- "$2"; exit 1; }]]
+	local _, err = self:run_command("sh", { "-c", cmd_str, "--", mime, dest })
+	return err == nil, err
+end
+
+---@return nil
+function M:paste_image()
+	local backend, mime, ext = self:detect_clipboard_image()
+	if not backend then
+		return self:notify_error("No files or image in clipboard")
+	end
+
+	local default_name = os.date("clipboard_%Y%m%d_%H%M%S") .. "." .. ext
+	local value, event = ya.input({
+		title = "Save clipboard image as:",
+		value = default_name,
+		pos = { "center", w = 50 },
+	})
+	if event ~= 1 then
+		return
+	end
+	local filename = (value and value ~= "") and value or default_name
+	if not filename:match("%.[^./\\]+$") then
+		filename = filename .. "." .. ext
+	end
+
+	local cwd_url = Url(get_cwd())
+	local dest_url = cwd_url:join(filename)
+	local dest = tostring(dest_url)
+
+	local existing = fs.cha(dest_url)
+	local backup = nil
+	if existing then
+		local choice = self:ask_conflict(filename, false)
+		if choice == "skip" then
+			return
+		elseif choice == "rename" then
+			dest = self:unique_name(cwd_url, filename)
+			dest_url = Url(dest)
+		elseif choice == "overwrite" then
+			local mv_err
+			backup, mv_err = self:move_aside(dest)
+			if not backup then
+				return self:notify_error("Cannot overwrite: " .. tostring(mv_err))
+			end
+		end
+	end
+
+	local ok, err = self:save_clipboard_image(backend, mime, dest)
+	if not ok then
+		return self:notify_error(
+			"Image paste failed: " .. tostring(err) .. (backup and self:restore(backup, dest) or "")
+		)
+	end
+	local note = backup and self:trash_backup(backup)
+	if note then
+		self:notify_warn(filename .. ": " .. note)
+	end
+
+	self:record_paste({ dest }, (backup and not note) and { dest .. "\t" .. backup } or {})
+	ya.notify({
+		title = "Clipboard",
+		content = "Saved image: " .. (dest:match("[^/\\]+$") or filename),
+		timeout = 3,
+		level = "info",
+	})
+end
+
+-- Put the pasted paths on action-history's undo stack. The plugin's own arguments go in one string
+-- (as after `--` in keymap.toml); given as separate items they would be options of the `plugin`
+-- action itself and never reach action-history. `replaced` lines are "dest<TAB>backup in the trash".
+---@param paths string[]
+---@param replaced string[]
+function M:record_paste(paths, replaced)
+	local args = "--action=record --kind=paste --paths=" .. ya.quote(table.concat(paths, "\n"))
+	if #replaced > 0 then
+		args = args .. " --replaced=" .. ya.quote(table.concat(replaced, "\n"))
+	end
+	ya.emit("plugin", { "action-history", args })
+end
+
+---@param msg string
+---@return nil
+function M:notify_error(msg)
+	ya.notify({ title = "Clipboard", content = msg, timeout = 6.5, level = "error" })
+end
+
+---@param msg string
+function M:notify_warn(msg)
+	ya.notify({ title = "Clipboard", content = msg, timeout = 6.5, level = "warn" })
+end
+
+return M

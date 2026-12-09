@@ -1,0 +1,262 @@
+-- Self-check for sys-clipboard.yazi's paste (runs with plain lua on a real temp dir, yazi APIs
+-- stubbed): a folder pasted into itself is refused, a file pasted where it came from is kept as
+-- "name (1)", overwrite replaces and trashes the old file, a failed copy puts the original back (also a
+-- folder whose copy fails partway), a folder copies with its contents, symlinks inside a folder
+-- stay links (a yanked symlink itself is copied as what it points to), and a failed copy with nothing in the way leaves nothing behind, a folder given as ".../dir/" pastes. Copies fail for real
+-- (an unreadable source file), since the plugin copies with `cp -a`. A capital O/R with one file
+-- is that choice (it used to skip); with several it applies to all.
+-- usage: lua tests/main.lua
+
+local fails = 0
+local function check(expect, got, name)
+  if expect == got then
+    return
+  end
+  io.stderr:write("FAIL: " .. name .. "\n  expect: " .. tostring(expect) .. "\n  got:    " .. tostring(got) .. "\n")
+  fails = fails + 1
+end
+
+local work = (os.getenv("TMPDIR") or "/tmp") .. "/yazi-clip-test." .. tostring(math.random(100000, 999999))
+local function sh(cmd)
+  local ok = os.execute(cmd)
+  return ok == true or ok == 0
+end
+local function q(p)
+  return "'" .. p:gsub("'", "'\\''") .. "'"
+end
+local function writef(p, s)
+  local f = assert(io.open(p, "w"))
+  f:write(s)
+  f:close()
+end
+local function readf(p)
+  local f = io.open(p, "r")
+  if not f then
+    return nil
+  end
+  local s = f:read("*a")
+  f:close()
+  return s
+end
+local function ls(dir)
+  local p = io.popen("ls -A " .. q(dir) .. " 2>/dev/null | tr '\\n' ' '")
+  local s = p:read("*a")
+  p:close()
+  return s
+end
+
+-- yazi stubs
+local UrlMeta = {}
+UrlMeta.__index = UrlMeta
+UrlMeta.__tostring = function(u)
+  return u.path
+end
+function UrlMeta:join(name)
+  return setmetatable({ path = self.path .. "/" .. name }, UrlMeta)
+end
+_G.Url = function(p)
+  return setmetatable({ path = tostring(p) }, UrlMeta)
+end
+local notes, answers, emits = {}, {}, {}
+_G.cx = { active = { current = { cwd = work } } }
+_G.ya = {
+  sync = function(fn)
+    return function(...)
+      return fn({}, ...)
+    end
+  end,
+  target_os = function()
+    return "linux"
+  end,
+  input = function()
+    return table.remove(answers, 1), 1
+  end,
+  notify = function(n)
+    table.insert(notes, n.content)
+  end,
+  emit = function(action, args)
+    table.insert(emits, action .. " " .. table.concat(args, " "))
+  end,
+  quote = q,
+  dbg = function() end,
+  err = function() end,
+}
+_G.fs = {
+  cha = function(url)
+    local p = tostring(url)
+    if not sh("test -e " .. q(p) .. " || test -L " .. q(p)) then
+      return nil
+    end
+    return { is_dir = sh("test -d " .. q(p)) }
+  end,
+  create = function(_, url)
+    return sh("mkdir -p -- " .. q(tostring(url))), "mkdir failed"
+  end,
+  remove = function(kind, url)
+    return sh("rm " .. (kind == "dir_all" and "-rf" or "-f") .. " -- " .. q(tostring(url)) .. " 2>/dev/null")
+  end,
+}
+_G.Command = function(prog)
+  local t = { prog = prog, args = {} }
+  function t:arg(a)
+    for _, v in ipairs(type(a) == "table" and a or { a }) do
+      table.insert(self.args, v)
+    end
+    return self
+  end
+  function t:output()
+    if self.prog == "gio" then -- never the real trash: "trash" into work/.trash
+      local p = self.args[#self.args]
+      local ok = sh("mkdir -p " .. q(work .. "/.trash") .. " && mv -- " .. q(p) .. " " .. q(work .. "/.trash/") .. " 2>/dev/null")
+      return { status = { success = ok }, stdout = "", stderr = "" }
+    end
+    local cmd = q(self.prog)
+    for _, a in ipairs(self.args) do
+      cmd = cmd .. " " .. q(tostring(a))
+    end
+    return { status = { success = sh(cmd .. " >/dev/null 2>&1") }, stdout = "", stderr = "" }
+  end
+  return t
+end
+
+local M = dofile((arg[0]:match("^(.*)/tests/[^/]+$") or ".") .. "/main.lua")
+-- paste these paths into `cwd`, as if they were on the clipboard
+local function paste(cwd, paths, replies)
+  notes, answers = {}, replies or {}
+  cx.active.current.cwd = cwd
+  M.paste_linux = function()
+    return paths, nil
+  end
+  M:paste()
+  return table.concat(notes, " | ")
+end
+
+sh("rm -rf " .. q(work) .. " && mkdir -p " .. q(work))
+
+-- 1) a folder pasted into itself is refused, nothing is created
+sh("mkdir -p " .. q(work .. "/proj/sub"))
+writef(work .. "/proj/a.txt", "A")
+local msg = paste(work .. "/proj", { work .. "/proj" })
+check(true, msg:find("can't paste a folder into itself", 1, true) ~= nil, "into itself: refused")
+check("a.txt sub ", ls(work .. "/proj"), "into itself: nothing created")
+msg = paste(work .. "/proj/sub", { work .. "/proj" })
+check(true, msg:find("can't paste a folder into itself", 1, true) ~= nil, "into its subfolder: refused")
+check("", ls(work .. "/proj/sub"), "into its subfolder: nothing created")
+
+-- 2) a file pasted where it came from is kept as "name (1)", without asking
+sh("mkdir -p " .. q(work .. "/same"))
+writef(work .. "/same/notes.txt", "N")
+msg = paste(work .. "/same", { work .. "/same/notes.txt" })
+check("N", readf(work .. "/same/notes.txt"), "same place: original kept")
+check("N", readf(work .. "/same/notes (1).txt"), "same place: copy as notes (1).txt")
+check("Pasted 1 file(s)", msg, "same place: no error")
+
+-- 3) overwrite replaces a different file; the old one goes to the trash, not away for good
+sh("mkdir -p " .. q(work .. "/a") .. " " .. q(work .. "/b"))
+writef(work .. "/a/x.txt", "NEW")
+writef(work .. "/b/x.txt", "OLD")
+paste(work .. "/b", { work .. "/a/x.txt" }, { "o" })
+check("NEW", readf(work .. "/b/x.txt"), "overwrite: replaced")
+check("x.txt ", ls(work .. "/b"), "overwrite: no backup left")
+check("OLD", readf(work .. "/.trash/x.txt.yazi-overwrite-bak"), "overwrite: old file in the trash")
+
+-- what goes to action-history: the plugin's arguments as one string (separate items would be options of
+-- yazi's `plugin` action and never reach the plugin), with the replaced original for undo
+check(
+  "plugin action-history --action=record --kind=paste --paths='" .. work .. "/b/x.txt' --replaced='"
+    .. work .. "/b/x.txt\t" .. work .. "/b/x.txt.yazi-overwrite-bak'",
+  emits[#emits],
+  "overwrite: recorded with the replaced original"
+)
+
+-- 4) a failed copy puts the original back
+writef(work .. "/b/x.txt", "OLD")
+sh("chmod 000 " .. q(work .. "/a/x.txt")) -- unreadable: the copy fails
+msg = paste(work .. "/b", { work .. "/a/x.txt" }, { "o" })
+sh("chmod 644 " .. q(work .. "/a/x.txt"))
+check("OLD", readf(work .. "/b/x.txt"), "failed overwrite: original restored")
+check("x.txt ", ls(work .. "/b"), "failed overwrite: no backup left")
+check(true, msg:find("Failed to paste", 1, true) ~= nil, "failed overwrite: error shown")
+
+-- 5) a folder copies with its contents
+sh("mkdir -p " .. q(work .. "/dest"))
+paste(work .. "/dest", { work .. "/proj" })
+check("A", readf(work .. "/dest/proj/a.txt"), "folder: file copied")
+check(true, sh("test -d " .. q(work .. "/dest/proj/sub")), "folder: subfolder copied")
+
+-- 6) a folder overwrite whose copy fails partway puts the old folder back in its place, not
+-- inside the half-copied one
+sh("mkdir -p " .. q(work .. "/src/proj") .. " " .. q(work .. "/c/proj"))
+writef(work .. "/src/proj/a.txt", "A")
+writef(work .. "/src/proj/b.txt", "B")
+writef(work .. "/c/proj/old.txt", "OLD")
+sh("chmod 000 " .. q(work .. "/src/proj/b.txt")) -- a.txt copies, b.txt fails
+msg = paste(work .. "/c", { work .. "/src/proj" }, { "o" })
+check("old.txt ", ls(work .. "/c/proj"), "failed folder overwrite: old folder restored as it was")
+check("OLD", readf(work .. "/c/proj/old.txt"), "failed folder overwrite: old contents kept")
+check("proj ", ls(work .. "/c"), "failed folder overwrite: no backup left")
+check(true, msg:find("Failed to paste", 1, true) ~= nil, "failed folder overwrite: error shown")
+
+-- 7) a failed copy with nothing in the way leaves no half-made copy behind
+sh("mkdir -p " .. q(work .. "/d"))
+msg = paste(work .. "/d", { work .. "/src/proj" })
+sh("chmod 644 " .. q(work .. "/src/proj/b.txt"))
+check("", ls(work .. "/d"), "failed new paste: nothing left behind")
+check(true, msg:find("Failed to paste", 1, true) ~= nil, "failed new paste: error shown")
+
+-- 8) symlinks inside a folder are copied as links, not followed (a link to the parent folder used
+-- to nest the copy until "Too many levels of symbolic links")
+sh("mkdir -p " .. q(work .. "/loop/proj") .. " " .. q(work .. "/e"))
+writef(work .. "/loop/proj/a.txt", "A")
+sh("ln -s .. " .. q(work .. "/loop/proj/up"))
+msg = paste(work .. "/e", { work .. "/loop/proj" })
+check("Pasted 1 file(s)", msg, "symlink loop: pasted without error")
+check(true, sh("test -L " .. q(work .. "/e/proj/up")), "symlink loop: link copied as a link")
+check("a.txt up ", ls(work .. "/e/proj"), "symlink loop: nothing nested")
+
+-- 9) a yanked symlink (stow makes relative ones, ../../dotfiles/...) is pasted as a real copy of
+-- what it points to; pasted as a link it would point nowhere from its new folder
+sh("mkdir -p " .. q(work .. "/repo/conf") .. " " .. q(work .. "/home/.config") .. " " .. q(work .. "/backup"))
+writef(work .. "/repo/conf/app.conf", "CONF")
+sh("ln -s ../../repo/conf/app.conf " .. q(work .. "/home/.config/app.conf"))
+msg = paste(work .. "/backup", { work .. "/home/.config/app.conf" })
+check(false, sh("test -L " .. q(work .. "/backup/app.conf")), "yanked symlink: pasted as a real file")
+check("CONF", readf(work .. "/backup/app.conf"), "yanked symlink: content copied")
+
+-- 11) where the replaced file can't go to the trash, the paste still counts as done: it is kept
+-- as name.yazi-overwrite-bak with a warning, not reported as a failed paste
+writef(work .. "/b/x.txt", "OLD")
+sh("mkdir -p " .. q(work .. "/.trash") .. " && chmod 555 " .. q(work .. "/.trash")) -- the fake trash refuses
+msg = paste(work .. "/b", { work .. "/a/x.txt" }, { "o" })
+sh("chmod 755 " .. q(work .. "/.trash"))
+check("NEW", readf(work .. "/b/x.txt"), "untrashable overwrite: replaced")
+check("OLD", readf(work .. "/b/x.txt.yazi-overwrite-bak"), "untrashable overwrite: old file kept")
+check(nil, msg:find("Failed to paste", 1, true), "untrashable overwrite: not called a failed paste")
+check(true, msg:find("kept it at", 1, true) ~= nil, "untrashable overwrite: says where the old file is")
+
+-- 10) a folder on the clipboard as ".../dir/" (trailing slash) is pasted, not skipped silently
+sh("mkdir -p " .. q(work .. "/g"))
+msg = paste(work .. "/g", { work .. "/proj/" })
+check("Pasted 1 file(s)", msg, "trailing slash: pasted")
+check("A", readf(work .. "/g/proj/a.txt"), "trailing slash: folder copied by its name")
+
+-- 12) a capital answer with one file is that choice too (O overwrites, R renames), never a skip
+writef(work .. "/b/x.txt", "OLD")
+paste(work .. "/b", { work .. "/a/x.txt" }, { "O" })
+check("NEW", readf(work .. "/b/x.txt"), "capital O with one file: overwritten")
+writef(work .. "/b/x.txt", "OLD")
+paste(work .. "/b", { work .. "/a/x.txt" }, { "R" })
+check("NEW", readf(work .. "/b/x (1).txt"), "capital R with one file: renamed copy")
+-- with several files a capital still applies to all: one answer, both overwritten
+writef(work .. "/a/y.txt", "NEWY")
+writef(work .. "/b/x.txt", "OLD")
+writef(work .. "/b/y.txt", "OLDY")
+paste(work .. "/b", { work .. "/a/x.txt", work .. "/a/y.txt" }, { "O" })
+check("NEW NEWY", readf(work .. "/b/x.txt") .. " " .. readf(work .. "/b/y.txt"), "capital O with two files: both overwritten")
+
+sh("rm -rf " .. q(work))
+if fails == 0 then
+  print("ok: yazi sys-clipboard")
+else
+  os.exit(1)
+end
