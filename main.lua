@@ -80,15 +80,15 @@ function M:copy()
 	local display_server = self:linux_display_server()
 	ya.dbg("Clipboard", "display_server", display_server)
 
+	local backend = BACKENDS[display_server]
+	if not backend then
+		return ya.dbg("Clipboard", "Unknown display server detected") -- no clipboard to copy to
+	end
+
 	local paths = get_yanked_paths()
 	ya.dbg("Clipboard", "files", paths)
 	if #paths == 0 then
 		return self:notify_error("No files to copy")
-	end
-
-	local backend = BACKENDS[display_server]
-	if not backend then
-		return ya.dbg("Clipboard", "Unknown display server detected") -- no clipboard to copy to
 	end
 
 	local sh_args = { "-c", backend.copy, "--" }
@@ -96,18 +96,13 @@ function M:copy()
 		table.insert(sh_args, self:path_to_file_uri(p))
 	end
 
-	-- On Wayland, wl-copy forks to background but keeps stderr open,
-	-- causing output() to block until the forked process exits. Command:output()
-	-- always pipes stdout/stderr, so use spawn()/wait() instead.
-	local run_opts = nil
-	if display_server == "wayland" then
-		run_opts = {
-			capture_output = false,
-			stdout = Command.NULL,
-			stderr = Command.NULL,
-		}
-	end
-	local _, err = self:run_command("sh", sh_args, run_opts)
+	-- wl-copy and xclip both fork to the background holding stdout/stderr open, so output() (which
+	-- pipes them) would block until another app takes the clipboard; spawn()/wait() with NULL instead.
+	local _, err = self:run_command("sh", sh_args, {
+		capture_output = false,
+		stdout = Command.NULL,
+		stderr = Command.NULL,
+	})
 	if err then
 		return self:notify_error(err)
 	end
