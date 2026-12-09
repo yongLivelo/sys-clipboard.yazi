@@ -199,6 +199,7 @@ function M:paste()
 	local kept = {} -- pasted fine, but the replaced file couldn't go to the trash
 	local replaced = {} -- overwritten originals now in the trash, so undo can put them back
 	local apply_all = nil
+	local pasted = {} -- dests made by this paste: a second source with the same name never replaces one
 	for _, src in ipairs(paths) do
 		-- a folder can come as ".../dir/": drop the slash before taking the name
 		-- compared as written (symlinked paths aren't resolved)
@@ -214,9 +215,10 @@ function M:paste()
 				-- inside itself: the copy would land inside the folder being copied
 				table.insert(errors, name .. ": can't paste a folder into itself")
 				goto continue
-			elseif dest == source then
-				-- pasted where it came from: keep both, as "name (1)" (overwrite would move the source away)
-				dest = self:unique_name(cwd_url, name)
+			elseif dest == source or (existing and (pasted[dest] or self:same_file(source, dest))) then
+				-- pasted where it came from (also through a symlinked folder), or onto a copy this paste just
+				-- made: keep both, as "name (1)" (overwrite would move the source or that copy away)
+				dest = self:unique_name(cwd_url, name, self:is_dir(source))
 				dest_url = Url(dest)
 			elseif existing then
 				local choice = apply_all
@@ -227,7 +229,7 @@ function M:paste()
 					skipped = skipped + 1
 					goto continue
 				elseif choice == "rename" then
-					dest = self:unique_name(cwd_url, name)
+					dest = self:unique_name(cwd_url, name, self:is_dir(source))
 					dest_url = Url(dest)
 				elseif choice == "overwrite" then
 					local mv_err
@@ -242,6 +244,7 @@ function M:paste()
 			local ok, copy_err = self:copy_path(src, dest)
 			if ok then
 				copied = copied + 1
+				pasted[dest] = true
 				table.insert(created_paths, dest)
 				local note = backup and self:trash_backup(backup)
 				if note then
@@ -325,11 +328,31 @@ function M:ask_conflict(name, multiple)
 	end
 end
 
+---@param path string
+---@return boolean
+function M:is_dir(path)
+	local cha = fs.cha(Url(path), true) -- follow: a yanked symlink to a folder pastes as a folder
+	return cha ~= nil and cha.is_dir
+end
+
+-- True when both paths are the same file or folder, e.g. one reached through a symlinked folder.
+---@param a string
+---@param b string
+---@return boolean
+function M:same_file(a, b)
+	local out = Command("sh"):arg({ "-c", '[ "$1" -ef "$2" ]', "sh", a, b }):output()
+	return out ~= nil and out.status ~= nil and out.status.success
+end
+
 ---@param cwd_url Url
 ---@param name string
+---@param is_dir? boolean a folder keeps its whole name: "my.dir (1)", not "my (1).dir"
 ---@return string
-function M:unique_name(cwd_url, name)
-	local base, ext = name:match("^(.+)(%.[^.]+)$")
+function M:unique_name(cwd_url, name, is_dir)
+	local base, ext = nil, nil
+	if not is_dir then
+		base, ext = name:match("^(.+)(%.[^.]+)$")
+	end
 	if not base then
 		base = name
 		ext = ""
@@ -453,10 +476,19 @@ function M:parse_uri_list(text)
 	if not text or text == "" then
 		return {}
 	end
+	local f = io.open("/proc/sys/kernel/hostname", "r")
+	local hostname = f and f:read("*l") or ""
+	if f then
+		f:close()
+	end
 	local paths = {}
 	for line in text:gmatch("[^\r\n]+") do
 		if line:sub(1, 1) ~= "#" then
-			local path = line:match("^file://[^/]*(/.+)")
+			local host, path = line:match("^file://([^/]*)(/.+)")
+			-- a file on another machine (file://otherhost/...) isn't here to copy
+			if host ~= "" and host ~= "localhost" and host ~= hostname then
+				path = nil
+			end
 			if path then
 				path = path:gsub("%%(%x%x)", function(hex)
 					return string.char(tonumber(hex, 16))

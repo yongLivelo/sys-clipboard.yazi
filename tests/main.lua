@@ -265,6 +265,33 @@ writef(work .. "/b/y.txt", "OLDY")
 paste(work .. "/b", { work .. "/a/x.txt", work .. "/a/y.txt" }, { "O" })
 check("NEW NEWY", readf(work .. "/b/x.txt") .. " " .. readf(work .. "/b/y.txt"), "capital O with two files: both overwritten")
 
+-- 13) two sources with the same name, "overwrite all": the second never replaces the first's copy (whose
+-- backup would share the first one's name in the trash), it is kept as "x (1).txt"
+sh("mkdir -p " .. q(work .. "/h") .. " " .. q(work .. "/c2"))
+writef(work .. "/c2/x.txt", "C2")
+writef(work .. "/h/x.txt", "OLD")
+paste(work .. "/h", { work .. "/a/x.txt", work .. "/c2/x.txt" }, { "O" })
+check("NEW C2", readf(work .. "/h/x.txt") .. " " .. tostring(readf(work .. "/h/x (1).txt")), "same name twice: both kept")
+check("x (1).txt x.txt ", ls(work .. "/h"), "same name twice: no extra backup")
+
+-- 14) a folder renamed keeps its whole name: "my.dir (1)", not "my (1).dir"
+sh("mkdir -p " .. q(work .. "/src2/my.dir") .. " " .. q(work .. "/i/my.dir"))
+paste(work .. "/i", { work .. "/src2/my.dir" }, { "r" })
+check(true, sh("test -d " .. q(work .. "/i/my.dir (1)")), "folder rename: my.dir (1)")
+
+-- 15) pasted where it came from through a symlinked folder: kept as "name (1)" without asking
+sh("mkdir -p " .. q(work .. "/real") .. " && ln -s real " .. q(work .. "/via"))
+writef(work .. "/real/n.txt", "N")
+msg = paste(work .. "/via", { work .. "/real/n.txt" }, { "o" }) -- an "o" here would be wrong: must not be asked
+check("N", readf(work .. "/real/n.txt"), "symlinked same place: original kept")
+check("N", readf(work .. "/real/n (1).txt"), "symlinked same place: copy as n (1).txt")
+check("Pasted 1 file(s)", msg, "symlinked same place: no error")
+
+-- 16) a file:// link to another machine is not pasted as a local path
+local host = readf("/proc/sys/kernel/hostname"):gsub("%s+$", "")
+local got = M:parse_uri_list("file:///a\r\nfile://localhost/b\r\nfile://" .. host .. "/c\r\nfile://elsewhere/d\r\n")
+check("/a /b /c", table.concat(got, " "), "uri hosts: only this machine's")
+
 -- without action-history installed, a paste records nothing (emitting to it would pop "Plugin load failed")
 os.remove(work .. "/yazi-config/plugins/action-history.yazi/main.lua")
 local before = #emits
