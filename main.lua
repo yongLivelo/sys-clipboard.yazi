@@ -35,10 +35,16 @@ local get_yanked_paths = ya.sync(function(state)
 	return paths
 end)
 
+-- The folder to paste into: a search view's folder as its plain path ("search://..." isn't one);
+-- nil for a remote folder (sftp://...), whose path isn't on this machine.
 ---@param state table
----@return string
+---@return string?
 local get_cwd = ya.sync(function(state)
-	return tostring(cx.active.current.cwd)
+	local url = cx.active.current.cwd
+	local spec = url.spec or url
+	if spec.is_regular or spec.is_search then
+		return tostring(url.path)
+	end
 end)
 
 local M = {}
@@ -178,6 +184,10 @@ end
 
 ---@return nil
 function M:paste()
+	local cwd = get_cwd()
+	if not cwd then
+		return self:notify_error("Can't paste here: not a local folder")
+	end
 	local paths, err = self:paste_linux()
 	if err == "Unknown display server" then
 		return -- no clipboard to paste from
@@ -186,12 +196,12 @@ function M:paste()
 		return self:notify_error("Paste failed: " .. err)
 	end
 	if not paths or #paths == 0 then
-		return self:paste_image()
+		return self:paste_image(cwd)
 	end
 
 	ya.dbg("Clipboard", "paste paths", paths)
 
-	local cwd_url = Url(get_cwd())
+	local cwd_url = Url(cwd)
 	local copied = 0
 	local skipped = 0
 	local created_paths = {}
@@ -566,8 +576,9 @@ function M:save_clipboard_image(backend, mime, dest)
 	return err == nil, err
 end
 
+---@param cwd string
 ---@return nil
-function M:paste_image()
+function M:paste_image(cwd)
 	local backend, mime, ext = self:detect_clipboard_image()
 	if not backend then
 		return self:notify_error("No files or image in clipboard")
@@ -587,7 +598,7 @@ function M:paste_image()
 		filename = filename .. "." .. ext
 	end
 
-	local cwd_url = Url(get_cwd())
+	local cwd_url = Url(cwd)
 	local dest_url = cwd_url:join(filename)
 	local dest = tostring(dest_url)
 

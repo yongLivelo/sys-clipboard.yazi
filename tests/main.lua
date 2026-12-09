@@ -130,9 +130,10 @@ os.getenv = function(k)
   return real_getenv(k)
 end
 
-local function paste(cwd, paths, replies)
+-- `kind`: how yazi shows the folder (default a plain local folder; "is_search" a search view of it)
+local function paste(cwd, paths, replies, kind)
   notes, answers = {}, replies or {}
-  cx.active.current.cwd = cwd
+  cx.active.current.cwd = { path = cwd, [kind or "is_regular"] = true }
   M.paste_linux = function()
     return paths, nil
   end
@@ -291,6 +292,16 @@ check("Pasted 1 file(s)", msg, "symlinked same place: no error")
 local host = readf("/proc/sys/kernel/hostname"):gsub("%s+$", "")
 local got = M:parse_uri_list("file:///a\r\nfile://localhost/b\r\nfile://" .. host .. "/c\r\nfile://elsewhere/d\r\n")
 check("/a /b /c", table.concat(got, " "), "uri hosts: only this machine's")
+
+-- 17) in a search view the paste lands in the searched folder (its url "search://..." is no path);
+-- in a remote folder (sftp://) nothing is written to the same path on this machine
+sh("mkdir -p " .. q(work .. "/s") .. " " .. q(work .. "/r"))
+msg = paste(work .. "/s", { work .. "/a/x.txt" }, {}, "is_search")
+check("Pasted 1 file(s)", msg, "search view: pasted")
+check("NEW", readf(work .. "/s/x.txt"), "search view: into the searched folder")
+msg = paste(work .. "/r", { work .. "/a/x.txt" }, {}, "is_remote")
+check("Can't paste here: not a local folder", msg, "remote folder: refused")
+check("", ls(work .. "/r"), "remote folder: nothing written locally")
 
 -- without action-history installed, a paste records nothing (emitting to it would pop "Plugin load failed")
 os.remove(work .. "/yazi-config/plugins/action-history.yazi/main.lua")
