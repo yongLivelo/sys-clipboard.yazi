@@ -121,6 +121,15 @@ end
 
 local M = dofile((arg[0]:match("^(.*)/tests/[^/]+$") or ".") .. "/main.lua")
 -- paste these paths into `cwd`, as if they were on the clipboard
+-- yazi's config folder for record_paste: action-history is installed there (removed in the last check)
+local real_getenv = os.getenv
+os.getenv = function(k)
+  if k == "YAZI_CONFIG_HOME" then
+    return work .. "/yazi-config"
+  end
+  return real_getenv(k)
+end
+
 local function paste(cwd, paths, replies)
   notes, answers = {}, replies or {}
   cx.active.current.cwd = cwd
@@ -132,6 +141,8 @@ local function paste(cwd, paths, replies)
 end
 
 sh("rm -rf " .. q(work) .. " && mkdir -p " .. q(work))
+sh("mkdir -p " .. q(work .. "/yazi-config/plugins/action-history.yazi"))
+writef(work .. "/yazi-config/plugins/action-history.yazi/main.lua", "")
 
 -- 1) a folder pasted into itself is refused, nothing is created
 sh("mkdir -p " .. q(work .. "/proj/sub"))
@@ -253,6 +264,14 @@ writef(work .. "/b/x.txt", "OLD")
 writef(work .. "/b/y.txt", "OLDY")
 paste(work .. "/b", { work .. "/a/x.txt", work .. "/a/y.txt" }, { "O" })
 check("NEW NEWY", readf(work .. "/b/x.txt") .. " " .. readf(work .. "/b/y.txt"), "capital O with two files: both overwritten")
+
+-- without action-history installed, a paste records nothing (emitting to it would pop "Plugin load failed")
+os.remove(work .. "/yazi-config/plugins/action-history.yazi/main.lua")
+local before = #emits
+writef(work .. "/a/solo.txt", "S")
+paste(work .. "/b", { work .. "/a/solo.txt" }, {})
+check("S", readf(work .. "/b/solo.txt"), "no action-history: pasted")
+check(before, #emits, "no action-history: nothing recorded")
 
 sh("rm -rf " .. q(work))
 if fails == 0 then

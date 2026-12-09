@@ -608,6 +608,17 @@ end
 ---@param paths string[]
 ---@param replaced string[]
 function M:record_paste(paths, replaced)
+	-- action-history is optional: without it, emitting to it pops "Plugin load failed" after every paste
+	local home = os.getenv("YAZI_CONFIG_HOME")
+	if not home or home == "" then
+		local xdg = os.getenv("XDG_CONFIG_HOME")
+		home = ((xdg and xdg ~= "") and xdg or (os.getenv("HOME") or "") .. "/.config") .. "/yazi"
+	end
+	local f = io.open(home .. "/plugins/action-history.yazi/main.lua", "r")
+	if not f then
+		return
+	end
+	f:close()
 	local args = "--action=record --kind=paste --paths=" .. ya.quote(table.concat(paths, "\n"))
 	if #replaced > 0 then
 		args = args .. " --replaced=" .. ya.quote(table.concat(replaced, "\n"))
