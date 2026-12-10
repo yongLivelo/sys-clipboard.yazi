@@ -369,6 +369,27 @@ check(true, (perr or ""):find("didn't answer", 1, true) ~= nil, "hung clipboard:
 got = M:parse_uri_list("file:/e\r\nfile://" .. host:upper() .. "/f\r\nfile://LocalHost/g\r\n")
 check("/e /f /g", table.concat(got, " "), "uri forms: file:/path and host case")
 
+-- 25) overwriting a folder that holds a later source of the same paste is refused: moved aside and
+-- trashed first, that source was gone before its turn
+sh("mkdir -p " .. q(work .. "/n/x") .. " " .. q(work .. "/o/x"))
+writef(work .. "/n/x/f.txt", "F")
+msg = paste(work .. "/n", { work .. "/o/x", work .. "/n/x/f.txt" }, { "O" })
+check("F", readf(work .. "/n/x/f.txt"), "overwrite folder holding a later source: source untouched")
+check("F", readf(work .. "/n/f.txt"), "overwrite folder holding a later source: that source pasted")
+check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite folder holding a later source: refused")
+
+-- 26) a missing wl-paste/xclip (`timeout` exits 127) says the command failed, not "No files or image"
+M.run_command = function()
+  return { status = { success = false, code = 127 }, stdout = "", stderr = "" }, nil
+end
+_, perr = real_paste_linux(M)
+M.run_command = real_run
+check(true, (perr or ""):find("Run command failed", 1, true) ~= nil, "clipboard tool missing: says so")
+
+-- 27) a clipboard entry with no name to paste ("file:///", ".../.") is reported, not dropped silently
+msg = paste(work .. "/b", { "/", work .. "/a/." })
+check(true, msg:find("Failed to paste", 1, true) ~= nil, "no name: reported")
+
 -- without action-history installed, a paste records nothing (emitting to it would pop "Plugin load failed")
 os.remove(work .. "/yazi-config/plugins/action-history.yazi/main.lua")
 local before = #emits

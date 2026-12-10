@@ -221,7 +221,9 @@ function M:paste()
 		-- compared as written (symlinked paths aren't resolved)
 		local source = src:gsub("/+$", "")
 		local name = source:match("[^/]+$")
-		if name then
+		if not name or name == "." or name == ".." then
+			table.insert(errors, src .. ": not a file or folder name")
+		else
 			local dest_url = cwd_url:join(name)
 			local dest = tostring(dest_url)
 
@@ -248,8 +250,12 @@ function M:paste()
 					dest = self:unique_name(cwd_url, name, self:is_dir(source))
 					dest_url = Url(dest)
 				elseif choice == "overwrite" then
-					if source:sub(1, #dest + 1) == dest .. "/" then
-						-- moving the folder aside would take the source with it
+					local holds_source = false
+					for p in pairs(pasted) do
+						holds_source = holds_source or p:sub(1, #dest + 1) == dest .. "/"
+					end
+					if holds_source then
+						-- moving the folder aside would take a source of this paste with it
 						table.insert(errors, name .. ": can't replace a folder with something inside it")
 						goto continue
 					end
@@ -497,6 +503,9 @@ function M:paste_linux()
 	end
 	if output and output.status.code == 124 then
 		return nil, "the clipboard didn't answer (the app holding it may be frozen)"
+	end
+	if output and (output.status.code == 126 or output.status.code == 127) then
+		return nil, "Run command failed: " .. backend.paste[2][2] .. " not found or not runnable"
 	end
 	if not (output and output.status.success) then
 		return {}, nil
