@@ -236,9 +236,10 @@ function M:paste()
 				-- inside itself: the copy would land inside the folder being copied
 				table.insert(errors, name .. ": can't paste a folder into itself")
 				goto continue
-			elseif dest == source or (existing and (pasted[dest] or self:same_file(source, dest))) then
-				-- pasted where it came from (also through a symlinked folder), or onto a copy this paste just
-				-- made: keep both, as "name (1)" (overwrite would move the source or that copy away)
+			elseif dest == source or (existing and (pasted[dest] or self:same_file(dest, paths))) then
+				-- pasted where it came from (also through a symlinked folder), onto another source of this
+				-- paste however written, or onto a copy this paste just made: keep both, as "name (1)"
+				-- (overwrite would move the source or that copy away)
 				dest = self:unique_name(cwd_url, name, self:is_dir(source))
 				dest_url = Url(dest)
 			elseif existing then
@@ -365,12 +366,17 @@ function M:is_dir(path)
 	return cha ~= nil and cha.is_dir
 end
 
--- True when both paths are the same file or folder, e.g. one reached through a symlinked folder.
+-- True when `a` is the same file or folder as any of `others`, e.g. one reached through a symlinked
+-- folder or written as "dir//name".
 ---@param a string
----@param b string
+---@param others string[]
 ---@return boolean
-function M:same_file(a, b)
-	local out = Command("sh"):arg({ "-c", '[ "$1" -ef "$2" ]', "sh", a, b }):output()
+function M:same_file(a, others)
+	local args = { "-c", 'a=$1; shift; for b; do [ "$a" -ef "$b" ] && exit 0; done; exit 1', "sh", a }
+	for _, b in ipairs(others) do
+		table.insert(args, b)
+	end
+	local out = Command("sh"):arg(args):output()
 	return out ~= nil and out.status ~= nil and out.status.success
 end
 

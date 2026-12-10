@@ -314,6 +314,12 @@ writef(work .. "/k/x.txt", "ORIG")
 paste(work .. "/k", { work .. "/a/x.txt", work .. "/k/x.txt" }, { "O" })
 check("ORIG NEW ORIG", readf(work .. "/k/x.txt") .. " " .. tostring(readf(work .. "/k/x (1).txt")) .. " "
   .. tostring(readf(work .. "/k/x (2).txt")), "source also a dest: nothing replaced")
+-- the same when that source is written another way ("k//x.txt", "sub/../x.txt")
+sh("rm -rf " .. q(work .. "/k") .. " && mkdir -p " .. q(work .. "/k"))
+writef(work .. "/k/x.txt", "ORIG")
+paste(work .. "/k", { work .. "/a/x.txt", work .. "/k//x.txt" }, { "O" })
+check("ORIG NEW ORIG", readf(work .. "/k/x.txt") .. " " .. tostring(readf(work .. "/k/x (1).txt")) .. " "
+  .. tostring(readf(work .. "/k/x (2).txt")), "source also a dest, written another way: nothing replaced")
 
 -- 19) a folder pasted into itself through a symlinked folder is refused up front (cp failed with
 -- "will not create hard link")
