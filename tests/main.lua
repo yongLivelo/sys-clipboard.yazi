@@ -120,12 +120,16 @@ _G.Command = function(prog)
 end
 
 local M = dofile((arg[0]:match("^(.*)/tests/[^/]+$") or ".") .. "/main.lua")
+local real_paste_linux = M.paste_linux -- paste() below stubs it
 -- paste these paths into `cwd`, as if they were on the clipboard
 -- yazi's config folder for record_paste: action-history is installed there (removed in the last check)
 local real_getenv = os.getenv
 os.getenv = function(k)
   if k == "YAZI_CONFIG_HOME" then
     return work .. "/yazi-config"
+  end
+  if k == "XDG_SESSION_TYPE" then
+    return "wayland"
   end
   return real_getenv(k)
 end
@@ -302,6 +306,68 @@ check("NEW", readf(work .. "/s/x.txt"), "search view: into the searched folder")
 msg = paste(work .. "/r", { work .. "/a/x.txt" }, {}, "is_remote")
 check("Can't paste here: not a local folder", msg, "remote folder: refused")
 check("", ls(work .. "/r"), "remote folder: nothing written locally")
+
+-- 18) a source that is also where another item lands is never overwritten: with "overwrite all", the
+-- original here went to the trash before its own copy, so it was never pasted
+sh("mkdir -p " .. q(work .. "/k"))
+writef(work .. "/k/x.txt", "ORIG")
+paste(work .. "/k", { work .. "/a/x.txt", work .. "/k/x.txt" }, { "O" })
+check("ORIG NEW ORIG", readf(work .. "/k/x.txt") .. " " .. tostring(readf(work .. "/k/x (1).txt")) .. " "
+  .. tostring(readf(work .. "/k/x (2).txt")), "source also a dest: nothing replaced")
+
+-- 19) a folder pasted into itself through a symlinked folder is refused up front (cp failed with
+-- "will not create hard link")
+sh("mkdir -p " .. q(work .. "/real3/sub") .. " && ln -s real3/sub " .. q(work .. "/via3"))
+msg = paste(work .. "/via3", { work .. "/real3" })
+check(true, msg:find("can't paste a folder into itself", 1, true) ~= nil, "symlinked into itself: refused")
+check("", ls(work .. "/real3/sub"), "symlinked into itself: nothing created")
+
+-- 20) overwriting a folder that holds the source is refused (moving it aside took the source along)
+sh("mkdir -p " .. q(work .. "/m/d/d"))
+writef(work .. "/m/d/d/f.txt", "F")
+msg = paste(work .. "/m", { work .. "/m/d/d" }, { "o" })
+check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite parent of source: refused")
+check("F", readf(work .. "/m/d/d/f.txt"), "overwrite parent of source: untouched")
+check("d ", ls(work .. "/m"), "overwrite parent of source: no backup left")
+
+-- 21) a failed overwrite never puts the original over a file someone else made at dest meanwhile
+writef(work .. "/b/x.txt", "OLD")
+local real_copy_path = M.copy_path
+M.copy_path = function(_, _, dest)
+  writef(dest, "THEIRS")
+  return false, "copy failed"
+end
+msg = paste(work .. "/b", { work .. "/a/x.txt" }, { "o" })
+M.copy_path = real_copy_path
+check("THEIRS", readf(work .. "/b/x.txt"), "restore race: their file kept")
+check("OLD", readf(work .. "/b/x.txt.yazi-overwrite-bak"), "restore race: original kept aside")
+check(true, msg:find("original left at", 1, true) ~= nil, "restore race: says where the original is")
+os.remove(work .. "/b/x.txt.yazi-overwrite-bak")
+
+-- 22) a name with a line break is not recorded for undo (the list is newline separated: undo would
+-- act on the pieces as paths)
+writef(work .. "/a/two\nlines.txt", "T")
+local n = #emits
+msg = paste(work .. "/b", { work .. "/a/two\nlines.txt" }, {})
+check("T", readf(work .. "/b/two\nlines.txt"), "newline name: pasted")
+check(n, #emits, "newline name: not recorded")
+check(true, msg:find("Not recorded for undo", 1, true) ~= nil, "newline name: says so")
+
+-- 23) clipboard reads go through `timeout`; one cut off says the clipboard didn't answer
+local real_run = M.run_command
+local ran
+M.run_command = function(_, prog)
+  ran = prog
+  return { status = { success = false, code = 124 }, stdout = "", stderr = "" }, nil
+end
+local _, perr = real_paste_linux(M)
+M.run_command = real_run
+check("timeout", ran, "hung clipboard: read under timeout")
+check(true, (perr or ""):find("didn't answer", 1, true) ~= nil, "hung clipboard: says so")
+
+-- 24) file:/path (no host part) is a local path; host names ignore case
+got = M:parse_uri_list("file:/e\r\nfile://" .. host:upper() .. "/f\r\nfile://LocalHost/g\r\n")
+check("/e /f /g", table.concat(got, " "), "uri forms: file:/path and host case")
 
 -- without action-history installed, a paste records nothing (emitting to it would pop "Plugin load failed")
 os.remove(work .. "/yazi-config/plugins/action-history.yazi/main.lua")

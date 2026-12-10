@@ -50,19 +50,20 @@ end)
 local M = {}
 
 -- The clipboard commands of each display server: copy (sh, file URIs as "$@"), paste of file URIs,
--- the list of offered types, and an image of type "$1" to stdout.
+-- the list of offered types, and an image of type "$1" to stdout. Reads go through `timeout`: they
+-- wait for the app that owns the clipboard, forever if it hangs (exit 124 when cut off).
 local BACKENDS = {
 	wayland = {
 		copy = [[printf '%s\r\n' "$@" | wl-copy -t text/uri-list]],
-		paste = { "wl-paste", { "-t", "text/uri-list" } },
-		types = { "wl-paste", { "--list-types" } },
-		image = [[wl-paste -t "$1"]],
+		paste = { "timeout", { "5", "wl-paste", "-t", "text/uri-list" } },
+		types = { "timeout", { "5", "wl-paste", "--list-types" } },
+		image = [[timeout 30 wl-paste -t "$1"]],
 	},
 	x11 = {
 		copy = [[printf '%s\r\n' "$@" | xclip -i -selection clipboard -t text/uri-list]],
-		paste = { "xclip", { "-o", "-selection", "clipboard", "-t", "text/uri-list" } },
-		types = { "xclip", { "-selection", "clipboard", "-t", "TARGETS", "-o" } },
-		image = [[xclip -o -selection clipboard -t "$1"]],
+		paste = { "timeout", { "5", "xclip", "-o", "-selection", "clipboard", "-t", "text/uri-list" } },
+		types = { "timeout", { "5", "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o" } },
+		image = [[timeout 30 xclip -o -selection clipboard -t "$1"]],
 	},
 }
 
@@ -209,7 +210,12 @@ function M:paste()
 	local kept = {} -- pasted fine, but the replaced file couldn't go to the trash
 	local replaced = {} -- overwritten originals now in the trash, so undo can put them back
 	local apply_all = nil
-	local pasted = {} -- dests made by this paste: a second source with the same name never replaces one
+	-- dests made by this paste, and its sources: neither is ever replaced (a source overwritten by an
+	-- earlier item would go to the trash before its own turn)
+	local pasted = {}
+	for _, src in ipairs(paths) do
+		pasted[(src:gsub("/+$", ""))] = true
+	end
 	for _, src in ipairs(paths) do
 		-- a folder can come as ".../dir/": drop the slash before taking the name
 		-- compared as written (symlinked paths aren't resolved)
@@ -221,7 +227,7 @@ function M:paste()
 
 			local existing = fs.cha(dest_url)
 			local backup = nil
-			if dest:sub(1, #source + 1) == source .. "/" then
+			if dest:sub(1, #source + 1) == source .. "/" or self:is_inside(cwd, source) then
 				-- inside itself: the copy would land inside the folder being copied
 				table.insert(errors, name .. ": can't paste a folder into itself")
 				goto continue
@@ -242,6 +248,11 @@ function M:paste()
 					dest = self:unique_name(cwd_url, name, self:is_dir(source))
 					dest_url = Url(dest)
 				elseif choice == "overwrite" then
+					if source:sub(1, #dest + 1) == dest .. "/" then
+						-- moving the folder aside would take the source with it
+						table.insert(errors, name .. ": can't replace a folder with something inside it")
+						goto continue
+					end
 					local mv_err
 					backup, mv_err = self:move_aside(dest)
 					if not backup then
@@ -354,6 +365,24 @@ function M:same_file(a, b)
 	return out ~= nil and out.status ~= nil and out.status.success
 end
 
+-- True when `path` is `folder` or inside it, with symlinks resolved (a yanked link to a folder is
+-- copied as that folder, and the cwd may be reached through a symlinked folder).
+---@param path string
+---@param folder string
+---@return boolean
+function M:is_inside(path, folder)
+	local out = Command("sh")
+		:arg({
+			"-c",
+			'p=$(realpath -e -- "$1") && f=$(realpath -e -- "$2") && case "$p/" in "$f/"*) exit 0;; esac; exit 1',
+			"sh",
+			path,
+			folder,
+		})
+		:output()
+	return out ~= nil and out.status ~= nil and out.status.success
+end
+
 ---@param cwd_url Url
 ---@param name string
 ---@param is_dir? boolean a folder keeps its whole name: "my.dir (1)", not "my (1).dir"
@@ -376,13 +405,6 @@ function M:unique_name(cwd_url, name, is_dir)
 		end
 		i = i + 1
 	end
-end
-
----@param path string
-function M:remove_path(path)
-	-- one of the two fails harmlessly: the path is either a file (or link) or a folder
-	fs.remove("file", Url(path))
-	fs.remove("dir_all", Url(path))
 end
 
 -- Move an existing dest aside before overwriting it, so a failed write can put it back.
@@ -422,15 +444,14 @@ function M:trash_backup(backup)
 	return "couldn't trash the replaced file, kept it at " .. backup
 end
 
--- Put the original back after a failed write. The write may have left a partial file or folder at
--- dest: remove it first, since a rename can't replace a non-empty folder (and mv would move the
--- backup inside it). Returns "" when restored, else a note saying where the original is.
+-- Put the original back after a failed write (which already removed its own partial result).
+-- Something at dest now isn't ours (made by someone else meanwhile): keep it, never rename over it.
+-- Returns "" when restored, else a note saying where the original is.
 ---@param backup string
 ---@param dest string
 ---@return string
 function M:restore(backup, dest)
-	self:remove_path(dest)
-	if os.rename(backup, dest) then
+	if not fs.cha(Url(dest)) and os.rename(backup, dest) then
 		return ""
 	end
 	return " (original left at " .. backup .. ")"
@@ -474,6 +495,9 @@ function M:paste_linux()
 	if err then
 		return nil, err
 	end
+	if output and output.status.code == 124 then
+		return nil, "the clipboard didn't answer (the app holding it may be frozen)"
+	end
 	if not (output and output.status.success) then
 		return {}, nil
 	end
@@ -487,15 +511,20 @@ function M:parse_uri_list(text)
 		return {}
 	end
 	local f = io.open("/proc/sys/kernel/hostname", "r")
-	local hostname = f and f:read("*l") or ""
+	local hostname = (f and f:read("*l") or ""):lower()
 	if f then
 		f:close()
 	end
 	local paths = {}
 	for line in text:gmatch("[^\r\n]+") do
 		if line:sub(1, 1) ~= "#" then
-			local host, path = line:match("^file://([^/]*)(/.+)")
-			-- a file on another machine (file://otherhost/...) isn't here to copy
+			-- file:///path, file://host/path, or file:/path (no host part, as some apps write it)
+			local host, path = "", line:match("^file:(/.+)")
+			if path and path:sub(1, 2) == "//" then
+				host, path = path:match("^//([^/]*)(/.+)")
+			end
+			-- a file on another machine (file://otherhost/...) isn't here to copy; host names ignore case
+			host = host and host:lower()
 			if host ~= "" and host ~= "localhost" and host ~= hostname then
 				path = nil
 			end
@@ -657,6 +686,17 @@ function M:record_paste(paths, replaced)
 		return
 	end
 	f:close()
+	-- the lists are newline/tab separated: a name holding either would be undone as other paths
+	for _, line in ipairs(paths) do
+		if line:find("[\r\n\t]") then
+			return self:notify_warn("Not recorded for undo: a name has a line break or tab")
+		end
+	end
+	for _, line in ipairs(replaced) do
+		if select(2, line:gsub("\t", "")) ~= 1 or line:find("[\r\n]") then
+			return self:notify_warn("Not recorded for undo: a name has a line break or tab")
+		end
+	end
 	local args = "--action=record --kind=paste --paths=" .. ya.quote(table.concat(paths, "\n"))
 	if #replaced > 0 then
 		args = args .. " --replaced=" .. ya.quote(table.concat(replaced, "\n"))
