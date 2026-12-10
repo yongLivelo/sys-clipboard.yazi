@@ -258,6 +258,10 @@ function M:paste()
 					for p in pairs(pasted) do
 						holds_source = holds_source or p:sub(1, #dest + 1) == dest .. "/"
 					end
+					-- also a source written another way ("dest//f", "x/../dest/f")
+					for _, p in ipairs(existing.is_dir and not holds_source and paths or {}) do
+						holds_source = holds_source or self:is_inside(p, dest)
+					end
 					if holds_source then
 						-- moving the folder aside would take a source of this paste with it
 						table.insert(errors, name .. ": can't replace a folder with something inside it")

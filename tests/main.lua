@@ -384,6 +384,15 @@ check("F", readf(work .. "/n/x/f.txt"), "overwrite folder holding a later source
 check("F", readf(work .. "/n/f.txt"), "overwrite folder holding a later source: that source pasted")
 check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite folder holding a later source: refused")
 
+-- the same when that later source is written another way ("n//x/f.txt"): its folder went to the
+-- trash and the source pasted was the new folder's f.txt
+sh("rm -rf " .. q(work .. "/n") .. " " .. q(work .. "/o") .. " && mkdir -p " .. q(work .. "/n/x") .. " " .. q(work .. "/o/x"))
+writef(work .. "/n/x/f.txt", "F")
+writef(work .. "/o/x/f.txt", "OTHER")
+msg = paste(work .. "/n", { work .. "/o/x", work .. "/n//x/f.txt" }, { "O" })
+check("F F", readf(work .. "/n/x/f.txt") .. " " .. tostring(readf(work .. "/n/f.txt")), "overwrite folder holding a later source written another way: untouched and pasted")
+check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite folder holding a later source written another way: refused")
+
 -- 26) a missing wl-paste/xclip (`timeout` exits 127) says the command failed, not "No files or image"
 M.run_command = function()
   return { status = { success = false, code = 127 }, stdout = "", stderr = "" }, nil
