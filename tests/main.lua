@@ -386,6 +386,19 @@ _, perr = real_paste_linux(M)
 M.run_command = real_run
 check(true, (perr or ""):find("Run command failed", 1, true) ~= nil, "clipboard tool missing: says so")
 
+-- 26b) copy with wl-copy missing (sh exits 127) names the missing tool, not "sh exited with code 127"
+M.run_command = function()
+  return nil, "Run command failed: sh exited with code 127"
+end
+_G.cx.yanked = { { url = { path = work .. "/a/x.txt", is_regular = true } } }
+notes = {}
+local real_cmd = Command
+_G.Command = setmetatable({ NULL = "null" }, { __call = function(_, prog) return real_cmd(prog) end })
+M:copy()
+_G.Command = real_cmd
+M.run_command = real_run
+check("Run command failed: wl-copy not found", table.concat(notes, " | "), "copy tool missing: names it")
+
 -- 27) a clipboard entry with no name to paste ("file:///", ".../.") is reported, not dropped silently
 msg = paste(work .. "/b", { "/", work .. "/a/." })
 check(true, msg:find("Failed to paste", 1, true) ~= nil, "no name: reported")

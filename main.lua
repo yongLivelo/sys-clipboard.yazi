@@ -110,6 +110,9 @@ function M:copy()
 		stdout = Command.NULL,
 		stderr = Command.NULL,
 	})
+	if err and err:find("code 12[67]$") then -- the shell couldn't run the clipboard tool
+		err = "Run command failed: " .. backend.copy:match("| (%S+)") .. " not found"
+	end
 	if err then
 		return self:notify_error(err)
 	end
