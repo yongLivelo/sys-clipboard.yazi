@@ -233,8 +233,9 @@ function M:paste()
 
 			local existing = fs.cha(dest_url)
 			local backup = nil
-			if dest:sub(1, #source + 1) == source .. "/" or self:is_inside(cwd, source) then
-				-- inside itself: the copy would land inside the folder being copied
+			if self:is_inside(cwd, source) then
+				-- inside itself: the copy would land inside the folder being copied (resolved: a symlinked
+				-- subfolder pointing elsewhere is not inside it)
 				table.insert(errors, name .. ": can't paste a folder into itself")
 				goto continue
 			elseif dest == source or (existing and (pasted[dest] or self:same_file(dest, paths))) then

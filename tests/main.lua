@@ -322,6 +322,12 @@ sh("mkdir -p " .. q(work .. "/real3/sub") .. " && ln -s real3/sub " .. q(work ..
 msg = paste(work .. "/via3", { work .. "/real3" })
 check(true, msg:find("can't paste a folder into itself", 1, true) ~= nil, "symlinked into itself: refused")
 check("", ls(work .. "/real3/sub"), "symlinked into itself: nothing created")
+-- but a folder pasted into a symlink inside it that points elsewhere lands outside it: pasted (the
+-- check compared the paths as written and refused it as into itself)
+sh("mkdir -p " .. q(work .. "/s4") .. " " .. q(work .. "/out4") .. " && ln -s ../out4 " .. q(work .. "/s4/link"))
+msg = paste(work .. "/s4/link", { work .. "/s4" })
+check("Pasted 1 file(s)", msg, "into a symlink inside it pointing elsewhere: pasted")
+check(true, sh("test -L " .. q(work .. "/out4/s4/link")), "into a symlink inside it pointing elsewhere: copied there")
 -- a yanked link to "/" holds every folder, so its paste is refused as into itself (the check looked
 -- for "//" and copied the whole disk); checked on is_inside so a regression here copies nothing
 sh("ln -s / " .. q(work .. "/rootlink"))
