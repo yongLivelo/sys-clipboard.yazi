@@ -219,7 +219,7 @@ function M:paste()
 	for _, src in ipairs(paths) do
 		pasted[(src:gsub("/+$", ""))] = true
 	end
-	for _, src in ipairs(paths) do
+	for i, src in ipairs(paths) do
 		-- a folder can come as ".../dir/": drop the slash before taking the name
 		-- compared as written (symlinked paths aren't resolved)
 		local source = src:gsub("/+$", "")
@@ -254,13 +254,14 @@ function M:paste()
 					dest = self:unique_name(cwd_url, name, self:is_dir(source))
 					dest_url = Url(dest)
 				elseif choice == "overwrite" then
+					-- this item's source or a later one (earlier ones are already copied), also written
+					-- another way ("dest//f", "x/../dest/f")
 					local holds_source = false
-					for p in pairs(pasted) do
-						holds_source = holds_source or p:sub(1, #dest + 1) == dest .. "/"
-					end
-					-- also a source written another way ("dest//f", "x/../dest/f")
-					for _, p in ipairs(existing.is_dir and not holds_source and paths or {}) do
-						holds_source = holds_source or self:is_inside(p, dest)
+					for j = i, #paths do
+						local p = paths[j]:gsub("/+$", "")
+						holds_source = holds_source
+							or p:sub(1, #dest + 1) == dest .. "/"
+							or (existing.is_dir and self:is_inside(p, dest))
 					end
 					if holds_source then
 						-- moving the folder aside would take a source of this paste with it

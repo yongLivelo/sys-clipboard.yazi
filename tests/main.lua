@@ -65,9 +65,6 @@ _G.ya = {
       return fn({}, ...)
     end
   end,
-  target_os = function()
-    return "linux"
-  end,
   input = function()
     return table.remove(answers, 1), 1
   end,
@@ -88,12 +85,6 @@ _G.fs = {
       return nil
     end
     return { is_dir = sh("test -d " .. q(p)) }
-  end,
-  create = function(_, url)
-    return sh("mkdir -p -- " .. q(tostring(url))), "mkdir failed"
-  end,
-  remove = function(kind, url)
-    return sh("rm " .. (kind == "dir_all" and "-rf" or "-f") .. " -- " .. q(tostring(url)) .. " 2>/dev/null")
   end,
 }
 _G.Command = function(prog)
@@ -392,6 +383,15 @@ writef(work .. "/o/x/f.txt", "OTHER")
 msg = paste(work .. "/n", { work .. "/o/x", work .. "/n//x/f.txt" }, { "O" })
 check("F F", readf(work .. "/n/x/f.txt") .. " " .. tostring(readf(work .. "/n/f.txt")), "overwrite folder holding a later source written another way: untouched and pasted")
 check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite folder holding a later source written another way: refused")
+
+-- 25b) a folder holding a source already pasted earlier in the same paste can be overwritten: that
+-- source is copied, nothing of this paste is lost (it was refused as "something inside it")
+sh("mkdir -p " .. q(work .. "/w/d") .. " " .. q(work .. "/x/d"))
+writef(work .. "/w/d/f.txt", "F")
+writef(work .. "/x/d/new.txt", "NEW")
+msg = paste(work .. "/w", { work .. "/w/d/f.txt", work .. "/x/d" }, { "O" })
+check("Pasted 2 file(s)", msg, "overwrite folder holding an earlier source: no error")
+check("F new.txt ", readf(work .. "/w/f.txt") .. " " .. ls(work .. "/w/d"), "overwrite folder holding an earlier source: both pasted")
 
 -- 26) a missing wl-paste/xclip (`timeout` exits 127) says the command failed, not "No files or image"
 M.run_command = function()
