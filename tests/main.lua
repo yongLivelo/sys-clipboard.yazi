@@ -386,6 +386,17 @@ msg = paste(work .. "/n", { work .. "/o/x", work .. "/n//x/f.txt" }, { "O" })
 check("F F", readf(work .. "/n/x/f.txt") .. " " .. tostring(readf(work .. "/n/f.txt")), "overwrite folder holding a later source written another way: untouched and pasted")
 check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite folder holding a later source written another way: refused")
 
+-- the same when that later source is a symlink written another way ("n//x/link"): resolving the
+-- link looked outside the folder, so the link went to the trash with it and the new folder's "link"
+-- was pasted in its place
+sh("rm -rf " .. q(work .. "/n") .. " " .. q(work .. "/o") .. " && mkdir -p " .. q(work .. "/n/x") .. " " .. q(work .. "/o/x") .. " " .. q(work .. "/t"))
+writef(work .. "/t/f.txt", "T")
+sh("ln -s ../../t/f.txt " .. q(work .. "/n/x/link"))
+writef(work .. "/o/x/link", "OTHER")
+msg = paste(work .. "/n", { work .. "/o/x", work .. "/n//x/link" }, { "O" })
+check("T T", tostring(readf(work .. "/n/x/link")) .. " " .. tostring(readf(work .. "/n/link")), "overwrite folder holding a later symlink source written another way: untouched and pasted")
+check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite folder holding a later symlink source written another way: refused")
+
 -- 25b) a folder holding a source already pasted earlier in the same paste can be overwritten: that
 -- source is copied, nothing of this paste is lost (it was refused as "something inside it")
 sh("mkdir -p " .. q(work .. "/w/d") .. " " .. q(work .. "/x/d"))

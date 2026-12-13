@@ -256,13 +256,14 @@ function M:paste()
 					dest_url = Url(dest)
 				elseif choice == "overwrite" then
 					-- this item's source or a later one (earlier ones are already copied), also written
-					-- another way ("dest//f", "x/../dest/f")
+					-- another way ("dest//f", "x/../dest/f"); a symlink is in it when it points there or
+					-- when its own folder (resolved) is there
 					local holds_source = false
 					for j = i, #paths do
 						local p = paths[j]:gsub("/+$", "")
 						holds_source = holds_source
 							or p:sub(1, #dest + 1) == dest .. "/"
-							or (existing.is_dir and self:is_inside(p, dest))
+							or (existing.is_dir and (self:is_inside(p, dest) or self:is_inside(p:match("^(.*)/") or "", dest)))
 					end
 					if holds_source then
 						-- moving the folder aside would take a source of this paste with it
