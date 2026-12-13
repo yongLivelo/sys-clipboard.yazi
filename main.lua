@@ -222,7 +222,6 @@ function M:paste()
 	end
 	for i, src in ipairs(paths) do
 		-- a folder can come as ".../dir/": drop the slash before taking the name
-		-- compared as written (symlinked paths aren't resolved)
 		local source = src:gsub("/+$", "")
 		local name = source:match("[^/]+$")
 		if not name or name == "." or name == ".." then
@@ -243,7 +242,6 @@ function M:paste()
 				-- paste however written, or onto a copy this paste just made: keep both, as "name (1)"
 				-- (overwrite would move the source or that copy away)
 				dest = self:unique_name(cwd_url, name, self:is_dir(source))
-				dest_url = Url(dest)
 			elseif existing then
 				local choice = apply_all
 				if not choice then
@@ -254,7 +252,6 @@ function M:paste()
 					goto continue
 				elseif choice == "rename" then
 					dest = self:unique_name(cwd_url, name, self:is_dir(source))
-					dest_url = Url(dest)
 				elseif choice == "overwrite" then
 					-- this item's source and later ones (earlier ones are already copied) that are there now,
 					-- however written or linked; only a folder (or a link to one) can hold them
@@ -667,7 +664,6 @@ function M:paste_image(cwd)
 			return
 		elseif choice == "rename" then
 			dest = self:unique_name(cwd_url, filename)
-			dest_url = Url(dest)
 		elseif choice == "overwrite" then
 			local mv_err
 			backup, mv_err = self:move_aside(dest)
