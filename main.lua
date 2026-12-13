@@ -255,26 +255,28 @@ function M:paste()
 					dest = self:unique_name(cwd_url, name, self:is_dir(source))
 					dest_url = Url(dest)
 				elseif choice == "overwrite" then
-					-- this item's source or a later one (earlier ones are already copied), also written
-					-- another way ("dest//f", "x/../dest/f"); a symlink is in it when it points there or
-					-- when its own folder (resolved) is there
-					local holds_source = false
+					-- this item's source and later ones (earlier ones are already copied) that are there now,
+					-- however written or linked; only a folder (or a link to one) can hold them
+					local present = {}
+					local holder = self:is_dir(dest)
 					for j = i, #paths do
-						local p = paths[j]:gsub("/+$", "")
-						holds_source = holds_source
-							or p:sub(1, #dest + 1) == dest .. "/"
-							or (existing.is_dir and (self:is_inside(p, dest) or self:is_inside(p:match("^(.*)/") or "", dest)))
-					end
-					if holds_source then
-						-- moving the folder aside would take a source of this paste with it
-						table.insert(errors, name .. ": can't replace a folder with something inside it")
-						goto continue
+						present[j] = holder and fs.cha(Url(paths[j]), true) ~= nil
 					end
 					local mv_err
 					backup, mv_err = self:move_aside(dest)
 					if not backup then
 						table.insert(errors, name .. ": cannot overwrite: " .. tostring(mv_err))
 						goto continue
+					end
+					for j = i, #paths do
+						if present[j] and not fs.cha(Url(paths[j]), true) then
+							-- it went aside with dest: the copy would take it from the new dest, then trash it
+							table.insert(
+								errors,
+								name .. ": can't replace a folder with something inside it" .. self:restore(backup, dest)
+							)
+							goto continue
+						end
 					end
 				end
 			end

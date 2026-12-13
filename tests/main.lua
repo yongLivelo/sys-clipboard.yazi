@@ -80,12 +80,14 @@ _G.ya = {
   err = function() end,
 }
 _G.fs = {
-  cha = function(url)
+  -- as yazi's: a symlink is itself (not a folder) unless `follow`
+  cha = function(url, follow)
     local p = tostring(url)
-    if not sh("test -e " .. q(p) .. " || test -L " .. q(p)) then
+    local link = not follow and sh("test -L " .. q(p))
+    if not link and not sh("test -e " .. q(p)) then
       return nil
     end
-    return { is_dir = sh("test -d " .. q(p)) }
+    return { is_dir = not link and sh("test -d " .. q(p)) }
   end,
 }
 _G.Command = function(prog)
@@ -400,6 +402,22 @@ writef(work .. "/o/x/link", "OTHER")
 msg = paste(work .. "/n", { work .. "/o/x", work .. "/n//x/link" }, { "O" })
 check("T T", tostring(readf(work .. "/n/x/link")) .. " " .. tostring(readf(work .. "/n/link")), "overwrite folder holding a later symlink source written another way: untouched and pasted")
 check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite folder holding a later symlink source written another way: refused")
+
+-- the same when the replaced thing is a symlink to a folder and the later source goes through it
+-- written another way ("n//x/f.txt"): the link went to the trash and the new folder's f.txt was pasted
+sh("rm -rf " .. q(work .. "/n") .. " " .. q(work .. "/o") .. " && mkdir -p " .. q(work .. "/n") .. " " .. q(work .. "/o/x") .. " " .. q(work .. "/t"))
+writef(work .. "/t/f.txt", "T")
+sh("ln -s ../t " .. q(work .. "/n/x"))
+writef(work .. "/o/x/f.txt", "OTHER")
+msg = paste(work .. "/n", { work .. "/o/x", work .. "/n//x/f.txt" }, { "O" })
+check("T T", tostring(readf(work .. "/n/x/f.txt")) .. " " .. tostring(readf(work .. "/n/f.txt")), "overwrite symlinked folder holding a later source: untouched and pasted")
+check(true, sh("test -L " .. q(work .. "/n/x")), "overwrite symlinked folder holding a later source: link kept")
+check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite symlinked folder holding a later source: refused")
+-- but a later source in the link's target, not reached through the link, doesn't stop the overwrite
+sh("rm -f " .. q(work .. "/n/f.txt"))
+msg = paste(work .. "/n", { work .. "/o/x", work .. "/t/f.txt" }, { "O" })
+check("OTHER T", tostring(readf(work .. "/n/x/f.txt")) .. " " .. tostring(readf(work .. "/n/f.txt")), "overwrite symlinked folder, source in its target: both pasted")
+check(true, sh("test -L " .. q(work .. "/.trash/x.yazi-overwrite-bak")), "overwrite symlinked folder, source in its target: link in the trash")
 
 -- 25b) a folder holding a source already pasted earlier in the same paste can be overwritten: that
 -- source is copied, nothing of this paste is lost (it was refused as "something inside it")
