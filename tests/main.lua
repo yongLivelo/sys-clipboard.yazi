@@ -320,6 +320,10 @@ sh("mkdir -p " .. q(work .. "/real3/sub") .. " && ln -s real3/sub " .. q(work ..
 msg = paste(work .. "/via3", { work .. "/real3" })
 check(true, msg:find("can't paste a folder into itself", 1, true) ~= nil, "symlinked into itself: refused")
 check("", ls(work .. "/real3/sub"), "symlinked into itself: nothing created")
+-- a yanked link to "/" holds every folder, so its paste is refused as into itself (the check looked
+-- for "//" and copied the whole disk); checked on is_inside so a regression here copies nothing
+sh("ln -s / " .. q(work .. "/rootlink"))
+check(true, M:is_inside(work, work .. "/rootlink"), "link to /: every folder is inside it")
 
 -- 20) overwriting a folder that holds the source is refused (moving it aside took the source along)
 sh("mkdir -p " .. q(work .. "/m/d/d"))

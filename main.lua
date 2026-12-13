@@ -396,7 +396,7 @@ function M:is_inside(path, folder)
 	local out = Command("sh")
 		:arg({
 			"-c",
-			'p=$(realpath -e -- "$1") && f=$(realpath -e -- "$2") && case "$p/" in "$f/"*) exit 0;; esac; exit 1',
+			'p=$(realpath -e -- "$1") && f=$(realpath -e -- "$2") && case "$p/" in "${f%/}/"*) exit 0;; esac; exit 1', -- ${f%/}: "/" itself holds everything
 			"sh",
 			path,
 			folder,
