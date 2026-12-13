@@ -66,6 +66,7 @@ local BACKENDS = {
 		image = [[timeout 30 xclip -o -selection clipboard -t "$1"]],
 	},
 }
+local NO_ANSWER = "the clipboard didn't answer (the app holding it may be frozen)"
 
 ---@param job ClipboardJob
 ---@return nil
@@ -516,7 +517,7 @@ function M:paste_linux()
 		return nil, err
 	end
 	if output and output.status.code == 124 then
-		return nil, "the clipboard didn't answer (the app holding it may be frozen)"
+		return nil, NO_ANSWER
 	end
 	if output and (output.status.code == 126 or output.status.code == 127) then
 		return nil, "Run command failed: " .. backend.paste[2][2] .. " not found or not runnable"
@@ -619,12 +620,12 @@ end
 ---@return boolean ok
 ---@return string? err
 function M:save_clipboard_image(backend, mime, dest)
-	local b = BACKENDS[backend]
-	if not b then
-		return false, "Unsupported image paste backend"
-	end
-	local cmd_str = NEW_PATH_ONLY .. b.image .. [[ > "$2" || { rm -f -- "$2"; exit 1; }]]
+	-- exit with the read's own code, not rm's: 124 means `timeout` cut off a frozen clipboard app
+	local cmd_str = NEW_PATH_ONLY .. BACKENDS[backend].image .. [[ > "$2" || { e=$?; rm -f -- "$2"; exit $e; }]]
 	local _, err = self:run_command("sh", { "-c", cmd_str, "--", mime, dest })
+	if err and err:find("code 124$") then
+		err = NO_ANSWER
+	end
 	return err == nil, err
 end
 

@@ -58,6 +58,7 @@ _G.Url = function(p)
   return setmetatable({ path = tostring(p) }, UrlMeta)
 end
 local notes, answers, emits = {}, {}, {}
+local cmd_prefix -- put before each stubbed command, e.g. a PATH with fake tools
 _G.cx = { active = { current = { cwd = work } } }
 _G.ya = {
   sync = function(fn)
@@ -105,7 +106,8 @@ _G.Command = function(prog)
     for _, a in ipairs(self.args) do
       cmd = cmd .. " " .. q(tostring(a))
     end
-    return { status = { success = sh(cmd .. " >/dev/null 2>&1") }, stdout = "", stderr = "" }
+    local ok, _, code = os.execute((cmd_prefix or "") .. cmd .. " >/dev/null 2>&1")
+    return { status = { success = ok == true or ok == 0, code = code }, stdout = "", stderr = "" }
   end
   return t
 end
@@ -413,6 +415,17 @@ M:copy()
 _G.Command = real_cmd
 M.run_command = real_run
 check("Run command failed: wl-copy not found", table.concat(notes, " | "), "copy tool missing: names it")
+
+-- 26c) an image read cut off by `timeout` (frozen clipboard app) says the clipboard didn't answer, not
+-- "sh exited with code 1", and leaves no partial image
+sh("mkdir -p " .. q(work .. "/bin") .. " && printf '#!/bin/sh\\nprintf partial; exit 124\\n' > " .. q(work .. "/bin/timeout")
+  .. " && chmod +x " .. q(work .. "/bin/timeout"))
+cmd_prefix = "PATH=" .. q(work .. "/bin") .. ":\"$PATH\" "
+local iok, ierr = M:save_clipboard_image("wayland", "image/png", work .. "/b/shot.png")
+cmd_prefix = nil
+check(false, iok, "frozen image read: failed")
+check(true, (ierr or ""):find("didn't answer", 1, true) ~= nil, "frozen image read: says the clipboard didn't answer")
+check(nil, readf(work .. "/b/shot.png"), "frozen image read: no partial image left")
 
 -- 27) a clipboard entry with no name to paste ("file:///", ".../.") is reported, not dropped silently
 msg = paste(work .. "/b", { "/", work .. "/a/." })
