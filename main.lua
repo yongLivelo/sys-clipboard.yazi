@@ -220,6 +220,7 @@ function M:paste()
 	for _, src in ipairs(paths) do
 		pasted[(src:gsub("/+$", ""))] = true
 	end
+	local source_ids = self:file_ids(paths) -- once: reading them for every taken name took minutes
 	for i, src in ipairs(paths) do
 		-- a folder can come as ".../dir/": drop the slash before taking the name
 		local source = src:gsub("/+$", "")
@@ -237,7 +238,7 @@ function M:paste()
 				-- subfolder pointing elsewhere is not inside it)
 				table.insert(errors, name .. ": can't paste a folder into itself")
 				goto continue
-			elseif dest == source or (existing and (pasted[dest] or self:same_file(dest, paths))) then
+			elseif dest == source or (existing and (pasted[dest] or source_ids[next(self:file_ids({ dest }))])) then
 				-- pasted where it came from (also through a symlinked folder), onto another source of this
 				-- paste however written, or onto a copy this paste just made: keep both, as "name (1)"
 				-- (overwrite would move the source or that copy away)
@@ -373,18 +374,21 @@ function M:is_dir(path)
 	return cha ~= nil and cha.is_dir
 end
 
--- True when `a` is the same file or folder as any of `others`, e.g. one reached through a symlinked
--- folder or written as "dir//name".
----@param a string
----@param others string[]
----@return boolean
-function M:same_file(a, others)
-	local args = { "-c", 'a=$1; shift; for b; do [ "$a" -ef "$b" ] && exit 0; done; exit 1', "sh", a }
-	for _, b in ipairs(others) do
-		table.insert(args, b)
+-- The files and folders at `paths` (missing ones left out) as a set of "device:inode", symlinks
+-- followed: the same one has the same id through a symlinked folder or written as "dir//name".
+---@param paths string[]
+---@return table<string, true>
+function M:file_ids(paths)
+	local args = { "-L", "-c", "%d:%i", "--" }
+	for _, p in ipairs(paths) do
+		table.insert(args, p)
 	end
-	local out = Command("sh"):arg(args):output()
-	return out ~= nil and out.status ~= nil and out.status.success
+	local out = Command("stat"):arg(args):output() -- fails when any is missing, but prints the others
+	local ids = {}
+	for id in (out and out.stdout or ""):gmatch("[^\n]+") do
+		ids[id] = true
+	end
+	return ids
 end
 
 -- True when `path` is `folder` or inside it, with symlinks resolved (a yanked link to a folder is

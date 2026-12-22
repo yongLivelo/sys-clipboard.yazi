@@ -90,8 +90,10 @@ _G.fs = {
     return { is_dir = not link and sh("test -d " .. q(p)) }
   end,
 }
-_G.Command = function(prog)
-  local t = { prog = prog, args = {} }
+local commands = {} -- every stubbed command, in order
+_G.Command = setmetatable({ NULL = "null" }, { __call = function(_, prog)
+  local t = { prog = prog, args = {}, stdio = {} }
+  table.insert(commands, t)
   function t:arg(a)
     for _, v in ipairs(type(a) == "table" and a or { a }) do
       table.insert(self.args, v)
@@ -108,11 +110,22 @@ _G.Command = function(prog)
     for _, a in ipairs(self.args) do
       cmd = cmd .. " " .. q(tostring(a))
     end
-    local ok, _, code = os.execute((cmd_prefix or "") .. cmd .. " >/dev/null 2>&1")
-    return { status = { success = ok == true or ok == 0, code = code }, stdout = "", stderr = "" }
+    local ok, _, code = os.execute((cmd_prefix or "") .. cmd .. " >" .. q(work .. "/.stdout") .. " 2>/dev/null")
+    return { status = { success = ok == true or ok == 0, code = code }, stdout = readf(work .. "/.stdout"), stderr = "" }
+  end
+  function t:stdout(v)
+    self.stdio.stdout = v
+    return self
+  end
+  function t:stderr(v)
+    self.stdio.stderr = v
+    return self
+  end
+  function t:spawn()
+    return { wait = function() return self:output().status end }
   end
   return t
-end
+end })
 
 local M = dofile((arg[0]:match("^(.*)/tests/[^/]+$") or ".") .. "/main.lua")
 local real_paste_linux = M.paste_linux -- paste() below stubs it
@@ -476,12 +489,24 @@ M.run_command = function()
 end
 _G.cx.yanked = { { url = { path = work .. "/a/x.txt", is_regular = true } } }
 notes = {}
-local real_cmd = Command
-_G.Command = setmetatable({ NULL = "null" }, { __call = function(_, prog) return real_cmd(prog) end })
 M:copy()
-_G.Command = real_cmd
 M.run_command = real_run
 check("Run command failed: wl-copy not found", table.concat(notes, " | "), "copy tool missing: names it")
+
+-- copy hands every yanked file to wl-copy as a link, typed as a file list, with stdout and stderr on
+-- NULL: wl-copy stays in the background holding them, so a pipe would hang the copy
+sh("mkdir -p " .. q(work .. "/bin"))
+writef(work .. "/bin/wl-copy", "#!/bin/sh\necho \"$@\" >" .. q(work .. "/wl.args") .. "\ncat >" .. q(work .. "/wl.in") .. "\n")
+sh("chmod +x " .. q(work .. "/bin/wl-copy"))
+_G.cx.yanked = { { url = { path = "/y/a b.txt", is_regular = true } }, { url = { path = "/y/é.txt", is_regular = true } } }
+notes = {}
+cmd_prefix = "PATH=" .. q(work .. "/bin") .. ":\"$PATH\" "
+M:copy()
+cmd_prefix = nil
+check("", table.concat(notes, " | "), "copy: no error")
+check("file:///y/a%20b.txt\r\nfile:///y/%C3%A9.txt\r\n", readf(work .. "/wl.in"), "copy: every file sent")
+check("-t text/uri-list\n", readf(work .. "/wl.args"), "copy: sent as a file list")
+check("null null", tostring(commands[#commands].stdio.stdout) .. " " .. tostring(commands[#commands].stdio.stderr), "copy: stdout and stderr on NULL")
 
 -- 26c) an image read cut off by `timeout` (frozen clipboard app) says the clipboard didn't answer, not
 -- "sh exited with code 1", and leaves no partial image
@@ -520,6 +545,24 @@ check(true, msg:find("Image paste failed", 1, true) ~= nil, "failed image overwr
 check("OLD", readf(work .. "/b/shot.png"), "failed image overwrite: original restored")
 check(nil, readf(work .. "/b/shot.png.yazi-overwrite-bak"), "failed image overwrite: no backup left")
 check(nil, readf(trashed), "failed image overwrite: original not trashed")
+
+-- 26e) sources are read once, not again for every taken name (1000 files over existing ones took minutes)
+sh("mkdir -p " .. q(work .. "/m1") .. " " .. q(work .. "/m2"))
+local many = {}
+for i = 1, 5 do
+  many[i] = work .. "/m1/" .. i
+  writef(many[i], "NEW")
+  writef(work .. "/m2/" .. i, "OLD")
+end
+commands = {}
+check("Skipped 5 file(s)", paste(work .. "/m2", many, { "S" }), "many taken names: skipped")
+local reads = 0
+for _, c in ipairs(commands) do
+  for _, a in ipairs(c.args) do
+    reads = reads + (a == many[5] and 1 or 0)
+  end
+end
+check(1, reads, "many taken names: each source read once")
 
 -- 27) a clipboard entry with no name to paste ("file:///", ".../.") is reported, not dropped silently
 msg = paste(work .. "/b", { "/", work .. "/a/." })
