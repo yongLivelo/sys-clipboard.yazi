@@ -333,6 +333,21 @@ check(true, sh("test -L " .. q(work .. "/out4/s4/link")), "into a symlink inside
 sh("ln -s / " .. q(work .. "/rootlink"))
 check(true, M:is_inside(work, work .. "/rootlink"), "link to /: every folder is inside it")
 
+-- the same for a yanked link to that folder; a plain file holds nothing, so it skips that check (a
+-- shell and two realpaths per file: half the time of a big paste)
+sh("ln -s real3 " .. q(work .. "/link3"))
+msg = paste(work .. "/real3", { work .. "/link3" })
+check(true, msg:find("can't paste a folder into itself", 1, true) ~= nil, "link to a folder into itself: refused")
+local real_is_inside, inside_checks = M.is_inside, 0
+M.is_inside = function(...)
+  inside_checks = inside_checks + 1
+  return real_is_inside(...)
+end
+msg = paste(work .. "/out4", { work .. "/a/x.txt" })
+M.is_inside = real_is_inside
+check("Pasted 1 file(s)", msg, "plain file: pasted")
+check(0, inside_checks, "plain file: no into-itself check")
+
 -- 20) overwriting a folder that holds the source is refused (moving it aside took the source along)
 sh("mkdir -p " .. q(work .. "/m/d/d"))
 writef(work .. "/m/d/d/f.txt", "F")
@@ -364,6 +379,15 @@ check("T", readf(work .. "/b/two\nlines.txt"), "newline name: pasted")
 check(n, #emits, "newline name: not recorded")
 check(true, msg:find("Not recorded for undo", 1, true) ~= nil, "newline name: says so")
 
+-- 22b) nor is a name that isn't valid UTF-8: yazi can't pass it to action-history, and the whole
+-- paste's record was lost with it ("Unknown history action: nil")
+writef(work .. "/a/caf\xe9.txt", "E")
+n = #emits
+msg = paste(work .. "/b", { work .. "/a/caf\xe9.txt" }, {})
+check("E", readf(work .. "/b/caf\xe9.txt"), "non-UTF-8 name: pasted")
+check(n, #emits, "non-UTF-8 name: not recorded")
+check(true, msg:find("Not recorded for undo", 1, true) ~= nil, "non-UTF-8 name: says so")
+
 -- 23) clipboard reads go through `timeout`; one cut off says the clipboard didn't answer
 local real_run = M.run_command
 local ran
@@ -379,6 +403,10 @@ check(true, (perr or ""):find("didn't answer", 1, true) ~= nil, "hung clipboard:
 -- 24) file:/path (no host part) is a local path; host names ignore case
 got = M:parse_uri_list("file:/e\r\nfile://" .. host:upper() .. "/f\r\nfile://LocalHost/g\r\n")
 check("/e /f /g", table.concat(got, " "), "uri forms: file:/path and host case")
+
+-- 24b) a path sent to other apps as a file:// link reads back as the same path
+check("file:///a%20b%25%C3%A9%23.txt", M:path_to_file_uri("/a b%é#.txt"), "file link: special characters coded")
+check("/a b%é#.txt", M:parse_uri_list(M:path_to_file_uri("/a b%é#.txt"))[1], "file link: same path back")
 
 -- 25) overwriting a folder that holds a later source of the same paste is refused: moved aside and
 -- trashed first, that source was gone before its turn
@@ -465,6 +493,33 @@ cmd_prefix = nil
 check(false, iok, "frozen image read: failed")
 check(true, (ierr or ""):find("didn't answer", 1, true) ~= nil, "frozen image read: says the clipboard didn't answer")
 check(nil, readf(work .. "/b/shot.png"), "frozen image read: no partial image left")
+
+-- 26d) a clipboard image saved over a file: the old file goes to the trash; when the save fails it is
+-- put back
+local function paste_image_over(fake_timeout)
+  writef(work .. "/b/shot.png", "OLD")
+  writef(work .. "/bin/timeout", "#!/bin/sh\n" .. fake_timeout .. "\n") -- stays executable
+  notes, answers = {}, { "shot.png", "o" }
+  local real_detect = M.detect_clipboard_image
+  M.detect_clipboard_image = function()
+    return "wayland", "image/png", "png"
+  end
+  cmd_prefix = "PATH=" .. q(work .. "/bin") .. ":\"$PATH\" "
+  M:paste_image(work .. "/b")
+  cmd_prefix = nil
+  M.detect_clipboard_image = real_detect
+  return table.concat(notes, " | ")
+end
+local trashed = work .. "/.trash/shot.png.yazi-overwrite-bak"
+check("Saved image: shot.png", paste_image_over("printf IMG"), "image overwrite: saved")
+check("IMG", readf(work .. "/b/shot.png"), "image overwrite: replaced")
+check("OLD", readf(trashed), "image overwrite: old file in the trash")
+os.remove(trashed)
+msg = paste_image_over("printf partial; exit 1")
+check(true, msg:find("Image paste failed", 1, true) ~= nil, "failed image overwrite: error shown")
+check("OLD", readf(work .. "/b/shot.png"), "failed image overwrite: original restored")
+check(nil, readf(work .. "/b/shot.png.yazi-overwrite-bak"), "failed image overwrite: no backup left")
+check(nil, readf(trashed), "failed image overwrite: original not trashed")
 
 -- 27) a clipboard entry with no name to paste ("file:///", ".../.") is reported, not dropped silently
 msg = paste(work .. "/b", { "/", work .. "/a/." })

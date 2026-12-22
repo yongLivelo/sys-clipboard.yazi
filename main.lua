@@ -232,7 +232,7 @@ function M:paste()
 
 			local existing = fs.cha(dest_url)
 			local backup = nil
-			if self:is_inside(cwd, source) then
+			if self:is_dir(source) and self:is_inside(cwd, source) then
 				-- inside itself: the copy would land inside the folder being copied (resolved: a symlinked
 				-- subfolder pointing elsewhere is not inside it)
 				table.insert(errors, name .. ": can't paste a folder into itself")
@@ -710,10 +710,11 @@ function M:record_paste(paths, replaced)
 		return
 	end
 	f:close()
-	-- the lists are newline/tab separated: a name holding either would be undone as other paths
+	-- the lists are newline/tab separated: a name holding either would be undone as other paths; and yazi
+	-- drops arguments that aren't UTF-8. `replaced` only repeats paths checked here, plus our suffix
 	for _, line in ipairs(paths) do
-		if line:find("[\r\n\t]") then
-			return self:notify_warn("Not recorded for undo: a name has a line break or tab")
+		if line:find("[\r\n\t]") or not utf8.len(line) then
+			return self:notify_warn("Not recorded for undo: a name has a line break or tab, or isn't valid UTF-8")
 		end
 	end
 	for _, line in ipairs(replaced) do
