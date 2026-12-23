@@ -45,7 +45,7 @@ desc = "Paste yanked system clipboard files"
 
 - Without a Wayland or X11 session (a TTY, SSH), copy and paste do nothing, silently.
 - A successful paste shows a notification.
-- Pasted files and folders are copied with `cp -a -H`: a yanked symlink is copied as what it points to, symlinks inside a folder stay links, permissions and times are kept. A copy that fails partway removes what it made (and an overwritten original is put back).
+- Pasted files and folders are copied with `cp -a -H`: a yanked symlink is copied as what it points to, symlinks inside a folder stay links, permissions and times are kept (as far as the drive can store them: one without ACLs still gets the copy). A copy that fails partway removes what it made (and an overwritten original is put back).
 - A file or folder replaced by "overwrite" goes to the trash as `name.yazi-overwrite-bak` (`gio trash`) instead of being deleted; if trashing fails (no trash on that drive) it is kept next to the copy with a warning; the paste still counts as done.
 - Every paste is recorded for [action-history.yazi](https://github.com/yongLivelo/action-history.yazi), so `u` undoes it; after an overwrite, `u` also puts the replaced file back from the trash. It is optional: without it installed, pastes are simply not recorded. A paste with a name that has a line break or tab, or isn't valid UTF-8, is not recorded either, with a warning.
 

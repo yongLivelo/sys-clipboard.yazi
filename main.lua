@@ -499,16 +499,25 @@ local NEW_PATH_ONLY = 'if [ -e "$2" ] || [ -L "$2" ]; then echo "$2 already exis
 -- cp -a copies symlinks inside a folder as links (never follows one into a loop or a huge tree) and
 -- keeps permissions and times; -H follows the yanked path itself, so a yanked symlink (stow's are
 -- relative, ../../dotfiles/...) is copied as what it points to, not as a link that points nowhere
--- from its new folder. A copy that fails partway removes its partial result.
+-- from its new folder. A copy that fails partway removes its partial result (chmod first: rm can't empty
+-- a read-only folder). cp also fails (exit 1) when all it couldn't do is store permissions or times, as
+-- ACLs on a drive without them: that copy is complete and kept. C.UTF-8: errors in English to tell them
+-- apart, accented names still readable.
+local COPY = NEW_PATH_ONLY
+	.. [[
+e=$(LC_ALL=C.UTF-8 cp -a -H -- "$1" "$2" 2>&1) && exit 0
+[ $? = 1 ] && [ -z "$(printf '%s\n' "$e" | grep -v '^cp: preserving ')" ] && [ -n "$e" ] && exit 0
+printf '%s\n' "$e" >&2
+chmod -R u+rwX -- "$2" 2>/dev/null
+rm -rf -- "$2"
+exit 1]]
+
 ---@param src string
 ---@param dest string
 ---@return boolean ok
 ---@return string? err
 function M:copy_path(src, dest)
-	local out, err =
-		Command("sh")
-			:arg({ "-c", NEW_PATH_ONLY .. 'cp -a -H -- "$1" "$2" || { rm -rf -- "$2"; exit 1; }', "sh", src, dest })
-			:output()
+	local out, err = Command("sh"):arg({ "-c", COPY, "sh", src, dest }):output()
 	if err then
 		return false, tostring(err)
 	end

@@ -234,6 +234,37 @@ sh("chmod 644 " .. q(work .. "/src/proj/b.txt"))
 check("", ls(work .. "/d"), "failed new paste: nothing left behind")
 check(true, msg:find("Failed to paste", 1, true) ~= nil, "failed new paste: error shown")
 
+-- 7b) the same with a read-only subfolder in the half-made copy (rm -rf alone can't empty it: the
+-- broken copy stayed under the real name and the old folder as proj.yazi-overwrite-bak)
+sh("mkdir -p " .. q(work .. "/ro/proj/locked"))
+writef(work .. "/ro/proj/locked/a.txt", "A")
+writef(work .. "/ro/proj/b.txt", "B")
+sh("chmod 555 " .. q(work .. "/ro/proj/locked") .. " && chmod 000 " .. q(work .. "/ro/proj/b.txt"))
+msg = paste(work .. "/c", { work .. "/ro/proj" }, { "o" })
+sh("chmod -R u+rwX " .. q(work .. "/ro") .. " " .. q(work .. "/c")) -- so the last cleanup can remove them
+check("old.txt ", ls(work .. "/c/proj"), "failed read-only folder overwrite: old folder restored")
+check("proj ", ls(work .. "/c"), "failed read-only folder overwrite: no backup left")
+check(true, msg:find("Failed to paste", 1, true) ~= nil, "failed read-only folder overwrite: error shown")
+
+-- 7c) a drive that can't store extra permissions (ACLs) makes cp fail after copying everything: that
+-- copy is kept; with any other error too, or cp killed, it is removed
+sh("mkdir -p " .. q(work .. "/cpbin") .. " " .. q(work .. "/acl"))
+writef(work .. "/acl-src.txt", "ACL")
+local function paste_with_cp(ending) -- the real copy, then this ending
+  writef(work .. "/cpbin/cp", "#!/bin/sh\nPATH=/usr/bin:/bin cp \"$@\"\n"
+    .. "echo \"cp: preserving permissions for 'x': Operation not supported\" >&2\n" .. ending .. "\n")
+  sh("chmod +x " .. q(work .. "/cpbin/cp"))
+  cmd_prefix = "PATH=" .. q(work .. "/cpbin") .. ":\"$PATH\" "
+  local shown = paste(work .. "/acl", { work .. "/acl-src.txt" })
+  cmd_prefix = nil
+  local left = readf(work .. "/acl/acl-src.txt")
+  os.remove(work .. "/acl/acl-src.txt")
+  return shown:match("^%a+") .. " " .. tostring(left)
+end
+check("Pasted ACL", paste_with_cp("exit 1"), "permissions not storable: copy kept")
+check("Failed nil", paste_with_cp("echo \"cp: error writing 'x': No space left on device\" >&2; exit 1"), "permissions and another error: copy removed")
+check("Failed nil", paste_with_cp("kill -9 $$"), "cp killed after a permissions error: copy removed")
+
 -- 8) symlinks inside a folder are copied as links, not followed (a link to the parent folder used
 -- to nest the copy until "Too many levels of symbolic links")
 sh("mkdir -p " .. q(work .. "/loop/proj") .. " " .. q(work .. "/e"))
@@ -263,6 +294,11 @@ check("NEW", readf(work .. "/b/x.txt"), "untrashable overwrite: replaced")
 check("OLD", readf(work .. "/b/x.txt.yazi-overwrite-bak"), "untrashable overwrite: old file kept")
 check(nil, msg:find("Failed to paste", 1, true), "untrashable overwrite: not called a failed paste")
 check(true, msg:find("kept it at", 1, true) ~= nil, "untrashable overwrite: says where the old file is")
+check(
+  "plugin action-history --action=record --kind=paste --paths='" .. work .. "/b/x.txt'",
+  emits[#emits],
+  "untrashable overwrite: recorded without a replaced file (it isn't in the trash)"
+)
 
 -- 10) a folder on the clipboard as ".../dir/" (trailing slash) is pasted, not skipped silently
 sh("mkdir -p " .. q(work .. "/g"))
@@ -535,6 +571,26 @@ check("file:///y/a%20b.txt\r\nfile:///y/%C3%A9.txt\r\n", readf(work .. "/wl.in")
 check("-t text/uri-list\n", readf(work .. "/wl.args"), "copy: sent as a file list")
 check("null null", tostring(commands[#commands].stdio.stdout) .. " " .. tostring(commands[#commands].stdio.stderr), "copy: stdout and stderr on NULL")
 
+-- paste reads the clipboard with wl-paste: the file list when there is one, else an image
+sh("mkdir -p " .. q(work .. "/clip"))
+writef(work .. "/bin/wl-paste", "#!/bin/sh\ncase \"$*\" in\n'-t text/uri-list') cat " .. q(work .. "/wl.uris")
+  .. ";;\n--list-types) printf 'text/html\\nimage/png\\n';;\n'-t image/png') printf IMG;;\n*) exit 1;;\nesac\n")
+sh("chmod +x " .. q(work .. "/bin/wl-paste"))
+writef(work .. "/wl.uris", "file://" .. work .. "/a/x.txt\r\n")
+M.paste_linux = real_paste_linux
+cx.active.current.cwd = { path = work .. "/clip", is_regular = true }
+cmd_prefix = "PATH=" .. q(work .. "/bin") .. ":\"$PATH\" "
+notes = {}
+M:paste()
+check("Pasted 1 file(s)", table.concat(notes, " | "), "clipboard file: pasted")
+check("NEW", readf(work .. "/clip/x.txt"), "clipboard file: content copied")
+os.remove(work .. "/wl.uris") -- no file list: wl-paste fails, as with an image on the clipboard
+notes, answers = {}, { "pic" }
+M:paste()
+cmd_prefix = nil
+check("Saved image: pic.png", table.concat(notes, " | "), "clipboard image: saved")
+check("IMG", readf(work .. "/clip/pic.png"), "clipboard image: content saved")
+
 -- 26c) an image read cut off by `timeout` (frozen clipboard app) says the clipboard didn't answer, not
 -- "sh exited with code 1", and leaves no partial image
 sh("mkdir -p " .. q(work .. "/bin") .. " && printf '#!/bin/sh\\nprintf partial; exit 124\\n' > " .. q(work .. "/bin/timeout")
@@ -566,6 +622,12 @@ local trashed = work .. "/.trash/shot.png.yazi-overwrite-bak"
 check("Saved image: shot.png", paste_image_over("printf IMG"), "image overwrite: saved")
 check("IMG", readf(work .. "/b/shot.png"), "image overwrite: replaced")
 check("OLD", readf(trashed), "image overwrite: old file in the trash")
+check(
+  "plugin action-history --action=record --kind=paste --paths='" .. work .. "/b/shot.png' --replaced='"
+    .. work .. "/b/shot.png\t" .. work .. "/b/shot.png.yazi-overwrite-bak'",
+  emits[#emits],
+  "image overwrite: recorded with the replaced file"
+)
 os.remove(trashed)
 msg = paste_image_over("printf partial; exit 1")
 check(true, msg:find("Image paste failed", 1, true) ~= nil, "failed image overwrite: error shown")
