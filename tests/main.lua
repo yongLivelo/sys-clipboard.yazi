@@ -57,7 +57,7 @@ end
 _G.Url = function(p)
   return setmetatable({ path = tostring(p) }, UrlMeta)
 end
-local notes, answers, emits = {}, {}, {}
+local notes, titles, answers, emits = {}, {}, {}, {}
 local cmd_prefix -- put before each stubbed command, e.g. a PATH with fake tools
 _G.cx = { active = { current = { cwd = work } } }
 _G.ya = {
@@ -66,7 +66,8 @@ _G.ya = {
       return fn({}, ...)
     end
   end,
-  input = function() -- an answer is the typed text, or { text } when Esc is pressed after typing it
+  input = function(o) -- an answer is the typed text, or { text } when Esc is pressed after typing it
+    table.insert(titles, utf8.len(o.title) and o.title or "") -- yazi shows an empty box for a title that isn't UTF-8
     local answer = table.remove(answers, 1)
     if type(answer) == "table" then
       return answer[1], 2
@@ -74,7 +75,9 @@ _G.ya = {
     return answer, 1
   end,
   notify = function(n)
-    table.insert(notes, n.content)
+    if utf8.len(n.content) then -- yazi shows nothing for text that isn't UTF-8
+      table.insert(notes, n.content)
+    end
   end,
   emit = function(action, args)
     table.insert(emits, action .. " " .. table.concat(args, " "))
@@ -454,6 +457,18 @@ msg = paste(work .. "/b", { work .. "/a/caf\xe9.txt" }, {})
 check("E", readf(work .. "/b/caf\xe9.txt"), "non-UTF-8 name: pasted")
 check(n, #emits, "non-UTF-8 name: not recorded")
 check(true, msg:find("Not recorded for undo", 1, true) ~= nil, "non-UTF-8 name: says so")
+
+-- 22c) such a name is still shown, with "?" for the odd bytes, in the question, the kept-file warning
+-- and the error (yazi shows nothing for text that isn't UTF-8: a failed paste looked like a good one)
+sh("mkdir -p " .. q(work .. "/.trash") .. " && chmod 555 " .. q(work .. "/.trash"))
+msg = paste(work .. "/b", { work .. "/a/caf\xe9.txt" }, { "o" })
+sh("chmod 755 " .. q(work .. "/.trash"))
+check("caf?.txt exists: (o)verwrite (r)ename (s)kip", titles[#titles], "non-UTF-8 name: question shown")
+check(true, msg:find("caf?.txt.yazi-overwrite-bak", 1, true) ~= nil, "non-UTF-8 name: kept-file warning shown")
+sh("mkdir -p " .. q(work .. "/bad") .. " && chmod 000 " .. q(work .. "/a/caf\xe9.txt"))
+msg = paste(work .. "/bad", { work .. "/a/caf\xe9.txt" })
+sh("chmod 644 " .. q(work .. "/a/caf\xe9.txt"))
+check(true, msg:find("Failed to paste:\ncaf?.txt", 1, true) ~= nil, "non-UTF-8 name: error shown")
 
 -- 23) clipboard reads go through `timeout`; one cut off says the clipboard didn't answer
 local real_run = M.run_command

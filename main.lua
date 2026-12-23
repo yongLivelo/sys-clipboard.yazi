@@ -49,6 +49,13 @@ end)
 
 local M = {}
 
+-- yazi shows nothing at all for text that isn't valid UTF-8, which a file name may not be
+---@param s string
+---@return string
+local function shown(s)
+	return utf8.len(s) and s or (s:gsub("[\x80-\xff]", "?"))
+end
+
 -- The clipboard commands of each display server: copy (sh, file URIs as "$@"), paste of file URIs,
 -- the list of offered types, and an image of type "$1" to stdout. Reads go through `timeout`: they
 -- wait for the app that owns the clipboard, forever if it hangs (exit 124 when cut off).
@@ -344,7 +351,7 @@ end
 ---@return ClipboardConflictChoice choice
 ---@return ClipboardConflictChoice? apply_all
 function M:ask_conflict(name, multiple)
-	local prompt = name .. " exists: (o)verwrite (r)ename (s)kip"
+	local prompt = shown(name) .. " exists: (o)verwrite (r)ename (s)kip"
 	if multiple then
 		prompt = prompt .. " (O/R/S=apply to all)"
 	end
@@ -739,11 +746,6 @@ function M:record_paste(paths, replaced)
 			return self:notify_warn("Not recorded for undo: a name has a line break or tab, or isn't valid UTF-8")
 		end
 	end
-	for _, line in ipairs(replaced) do
-		if select(2, line:gsub("\t", "")) ~= 1 or line:find("[\r\n]") then
-			return self:notify_warn("Not recorded for undo: a name has a line break or tab")
-		end
-	end
 	local args = "--action=record --kind=paste --paths=" .. ya.quote(table.concat(paths, "\n"))
 	if #replaced > 0 then
 		args = args .. " --replaced=" .. ya.quote(table.concat(replaced, "\n"))
@@ -754,12 +756,12 @@ end
 ---@param msg string
 ---@return nil
 function M:notify_error(msg)
-	ya.notify({ title = "Clipboard", content = msg, timeout = 6.5, level = "error" })
+	ya.notify({ title = "Clipboard", content = shown(msg), timeout = 6.5, level = "error" })
 end
 
 ---@param msg string
 function M:notify_warn(msg)
-	ya.notify({ title = "Clipboard", content = msg, timeout = 6.5, level = "warn" })
+	ya.notify({ title = "Clipboard", content = shown(msg), timeout = 6.5, level = "warn" })
 end
 
 return M
