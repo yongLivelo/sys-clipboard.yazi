@@ -8,6 +8,7 @@
 
 ---@class ClipboardRunCommandOpts
 ---@field capture_output? boolean
+---@field input? string sent to stdin (only with capture_output = false)
 ---@field stdout? Stdio
 ---@field stderr? Stdio
 ---@field allow_failure? boolean
@@ -56,18 +57,18 @@ local function shown(s)
 	return utf8.len(s) and s or (s:gsub("[\x80-\xff]", "?"))
 end
 
--- The clipboard commands of each display server: copy (sh, file URIs as "$@"), paste of file URIs,
+-- The clipboard commands of each display server: copy (sh, file URIs on stdin), paste of file URIs,
 -- the list of offered types, and an image of type "$1" to stdout. Reads go through `timeout`: they
 -- wait for the app that owns the clipboard, forever if it hangs (exit 124 when cut off).
 local BACKENDS = {
 	wayland = {
-		copy = [[printf '%s\r\n' "$@" | wl-copy -t text/uri-list]],
+		copy = "wl-copy -t text/uri-list",
 		paste = { "timeout", { "5", "wl-paste", "-t", "text/uri-list" } },
 		types = { "timeout", { "5", "wl-paste", "--list-types" } },
 		image = [[timeout 30 wl-paste -t "$1"]],
 	},
 	x11 = {
-		copy = [[printf '%s\r\n' "$@" | xclip -i -selection clipboard -t text/uri-list]],
+		copy = "xclip -i -selection clipboard -t text/uri-list",
 		paste = { "timeout", { "5", "xclip", "-o", "-selection", "clipboard", "-t", "text/uri-list" } },
 		types = { "timeout", { "5", "xclip", "-selection", "clipboard", "-t", "TARGETS", "-o" } },
 		image = [[timeout 30 xclip -o -selection clipboard -t "$1"]],
@@ -106,20 +107,22 @@ function M:copy()
 		return self:notify_error("No files to copy")
 	end
 
-	local sh_args = { "-c", backend.copy, "--" }
+	local uris = {}
 	for _, p in ipairs(paths) do
-		table.insert(sh_args, self:path_to_file_uri(p))
+		table.insert(uris, self:path_to_file_uri(p) .. "\r\n")
 	end
 
 	-- wl-copy and xclip both fork to the background holding stdout/stderr open, so output() (which
 	-- pipes them) would block until another app takes the clipboard; spawn()/wait() with NULL instead.
-	local _, err = self:run_command("sh", sh_args, {
+	-- The list goes through stdin: thousands of files don't fit in a command's arguments (2 MB).
+	local _, err = self:run_command("sh", { "-c", backend.copy }, {
 		capture_output = false,
+		input = table.concat(uris),
 		stdout = Command.NULL,
 		stderr = Command.NULL,
 	})
 	if err and err:find("code 12[67]$") then -- the shell couldn't run the clipboard tool
-		err = "Run command failed: " .. backend.copy:match("| (%S+)") .. " not found"
+		err = "Run command failed: " .. backend.copy:match("^%S+") .. " not found"
 	end
 	if err then
 		return self:notify_error(err)
@@ -156,6 +159,9 @@ function M:run_command(program, args, opts)
 
 	local output, err
 	if opts.capture_output == false then
+		if opts.input then
+			cmd = cmd:stdin(Command.PIPED)
+		end
 		if opts.stdout then
 			cmd = cmd:stdout(opts.stdout)
 		end
@@ -166,8 +172,18 @@ function M:run_command(program, args, opts)
 		local child
 		child, err = cmd:spawn()
 		if not err then
-			local status
-			status, err = child:wait()
+			local status, input_err
+			if opts.input then
+				local ok
+				ok, input_err = child:write_all(opts.input)
+				if ok then
+					_, input_err = child:flush()
+				end
+			end
+			status, err = child:wait() -- closes stdin first
+			if not err and status.success then -- otherwise the exit code says more than the broken pipe
+				err = input_err
+			end
 			if not err then
 				output = { status = status, stdout = "", stderr = "" }
 			end
@@ -650,8 +666,11 @@ end
 ---@return boolean ok
 ---@return string? err
 function M:save_clipboard_image(backend, mime, dest)
+	-- -s: a read that sends nothing but exits 0 is a failure too, not an empty image
 	-- exit with the read's own code, not rm's: 124 means `timeout` cut off a frozen clipboard app
-	local cmd_str = NEW_PATH_ONLY .. BACKENDS[backend].image .. [[ > "$2" || { e=$?; rm -f -- "$2"; exit $e; }]]
+	local cmd_str = NEW_PATH_ONLY
+		.. BACKENDS[backend].image
+		.. [[ > "$2" && [ -s "$2" ] || { e=$?; rm -f -- "$2"; exit $e; }]]
 	local _, err = self:run_command("sh", { "-c", cmd_str, "--", mime, dest })
 	if err and err:find("code 124$") then
 		err = NO_ANSWER

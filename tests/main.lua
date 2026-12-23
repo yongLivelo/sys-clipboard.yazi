@@ -100,7 +100,7 @@ _G.fs = {
   end,
 }
 local commands = {} -- every stubbed command, in order
-_G.Command = setmetatable({ NULL = "null" }, { __call = function(_, prog)
+_G.Command = setmetatable({ NULL = "null", PIPED = "piped" }, { __call = function(_, prog)
   local t = { prog = prog, args = {}, stdio = {} }
   table.insert(commands, t)
   function t:arg(a)
@@ -119,7 +119,7 @@ _G.Command = setmetatable({ NULL = "null" }, { __call = function(_, prog)
     for _, a in ipairs(self.args) do
       cmd = cmd .. " " .. q(tostring(a))
     end
-    local ok, _, code = os.execute((cmd_prefix or "") .. cmd .. " >" .. q(work .. "/.stdout") .. " 2>/dev/null")
+    local ok, _, code = os.execute((cmd_prefix or "") .. cmd .. (self.input and " <" .. q(work .. "/.stdin") or "") .. " >" .. q(work .. "/.stdout") .. " 2>/dev/null")
     return { status = { success = ok == true or ok == 0, code = code }, stdout = readf(work .. "/.stdout"), stderr = "" }
   end
   function t:stdout(v)
@@ -130,8 +130,21 @@ _G.Command = setmetatable({ NULL = "null" }, { __call = function(_, prog)
     self.stdio.stderr = v
     return self
   end
+  function t:stdin(v)
+    self.stdio.stdin = v
+    return self
+  end
   function t:spawn()
-    return { wait = function() return self:output().status end }
+    return {
+      write_all = function(_, s)
+        assert(self.stdio.stdin == "piped", "write_all without a piped stdin")
+        self.input = s
+        writef(work .. "/.stdin", s)
+        return true
+      end,
+      flush = function() return true end,
+      wait = function() return self:output().status end,
+    }
   end
   return t
 end })
@@ -586,6 +599,19 @@ check("file:///y/a%20b.txt\r\nfile:///y/%C3%A9.txt\r\n", readf(work .. "/wl.in")
 check("-t text/uri-list\n", readf(work .. "/wl.args"), "copy: sent as a file list")
 check("null null", tostring(commands[#commands].stdio.stdout) .. " " .. tostring(commands[#commands].stdio.stderr), "copy: stdout and stderr on NULL")
 
+-- a selection too long for a command's arguments is copied whole
+_G.cx.yanked = {}
+for i = 1, 16000 do
+  cx.yanked[i] = { url = { path = "/y/" .. ("d"):rep(150) .. i, is_regular = true } }
+end
+notes = {}
+cmd_prefix = "PATH=" .. q(work .. "/bin") .. ":\"$PATH\" "
+M:copy()
+cmd_prefix = nil
+check("", table.concat(notes, " | "), "copy 16000 files: no error")
+local _, sent = (readf(work .. "/wl.in") or ""):gsub("\r\n", "")
+check(16000, sent, "copy 16000 files: all sent")
+
 -- paste reads the clipboard with wl-paste: the file list when there is one, else an image
 sh("mkdir -p " .. q(work .. "/clip"))
 writef(work .. "/bin/wl-paste", "#!/bin/sh\ncase \"$*\" in\n'-t text/uri-list') cat " .. q(work .. "/wl.uris")
@@ -649,6 +675,12 @@ check(true, msg:find("Image paste failed", 1, true) ~= nil, "failed image overwr
 check("OLD", readf(work .. "/b/shot.png"), "failed image overwrite: original restored")
 check(nil, readf(work .. "/b/shot.png.yazi-overwrite-bak"), "failed image overwrite: no backup left")
 check(nil, readf(trashed), "failed image overwrite: original not trashed")
+
+-- a read that sends nothing but exits 0 is a failed save, not an empty image
+msg = paste_image_over("exit 0")
+check(true, msg:find("Image paste failed", 1, true) ~= nil, "empty image: error shown")
+check("OLD", readf(work .. "/b/shot.png"), "empty image: original restored")
+check(nil, readf(trashed), "empty image: original not trashed")
 
 -- Esc on the image's name saves nothing
 check("", paste_image_over("printf IMG", { { "esc.png" } }), "Esc on the image name: no message")
