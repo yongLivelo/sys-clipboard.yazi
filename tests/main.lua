@@ -702,7 +702,7 @@ check(false, (M:save_clipboard_image("wayland", "image/png", work .. "/b/taken")
 cmd_prefix = nil
 check("THEIRS", readf(work .. "/b/taken"), "image onto a taken path: file kept")
 
--- 26e) sources are read once, not again for every taken name (1000 files over existing ones took minutes)
+-- 26e) sources are read up front, not again for every taken name (1000 files over existing ones took minutes)
 sh("mkdir -p " .. q(work .. "/m1") .. " " .. q(work .. "/m2"))
 local many = {}
 for i = 1, 5 do
@@ -718,7 +718,7 @@ for _, c in ipairs(commands) do
     reads = reads + (a == many[5] and 1 or 0)
   end
 end
-check(1, reads, "many taken names: each source read once")
+check(2, reads, "many taken names: each source read once as itself and once followed")
 
 -- nor is each one looked up again for every overwritten folder (500 folders took over 30 s)
 many = {}
@@ -729,6 +729,53 @@ end
 lookups = {}
 check("Pasted 5 file(s)", paste(work .. "/m4", many, { "O" }), "many taken folders: overwritten")
 check(lookups[many[1]], lookups[many[5]], "many taken folders: the last looked up no more than the first")
+
+-- 26f) the ids of more sources than fit in one command's arguments are all read (none were, so a source
+-- in the target folder written another way was overwritten)
+many = {}
+for i = 1, 16000 do
+  many[i] = "/y/" .. ("d"):rep(150) .. i
+end
+many[#many + 1] = work .. "/a/x.txt"
+check(true, next(M:file_ids(many, true)) ~= nil, "16000 sources: ids read")
+
+-- 26g) a file pasted onto a link to it asks, and "overwrite" replaces only the link (it was always kept
+-- as "app (1).conf")
+sh("mkdir -p " .. q(work .. "/ln") .. " " .. q(work .. "/ln2") .. " && ln -s ../repo/conf/app.conf " .. q(work .. "/ln/app.conf"))
+msg = paste(work .. "/ln", { work .. "/repo/conf/app.conf" }, { "o" })
+check("Pasted 1 file(s)", msg, "file over its link: pasted")
+check("app.conf ", ls(work .. "/ln"), "file over its link: link replaced")
+check(false, sh("test -L " .. q(work .. "/ln/app.conf")), "file over its link: now a real file")
+check("CONF CONF", readf(work .. "/ln/app.conf") .. " " .. readf(work .. "/repo/conf/app.conf"), "file over its link: source untouched")
+check(true, sh("test -L " .. q(work .. "/.trash/app.conf.yazi-overwrite-bak")), "file over its link: link in the trash")
+
+-- a yanked link pasted where it came from through a symlinked folder is still kept as "(1)", unasked
+sh("ln -sf ../repo/conf/app.conf " .. q(work .. "/ln/app.conf") .. " && ln -s ln " .. q(work .. "/vialn"))
+msg = paste(work .. "/ln", { work .. "/vialn/app.conf" }, { "o" })
+check("Pasted 1 file(s)", msg, "link in the same place: pasted")
+check("app (1).conf app.conf ", ls(work .. "/ln"), "link in the same place: both kept")
+check(true, sh("test -L " .. q(work .. "/ln/app.conf")), "link in the same place: link untouched")
+-- also a link to a folder, given as ".../dir/" (that slash alone makes stat follow it)
+sh("mkdir -p " .. q(work .. "/ln4") .. " && ln -s ../proj " .. q(work .. "/ln4/p") .. " && ln -s ln4 " .. q(work .. "/vialn4"))
+msg = paste(work .. "/ln4", { work .. "/vialn4/p/" }, { "o" })
+check("p p (1) ", ls(work .. "/ln4"), "folder link in the same place, trailing slash: both kept")
+check(true, sh("test -L " .. q(work .. "/ln4/p")), "folder link in the same place, trailing slash: link untouched")
+
+-- and a yanked link to the taken file itself: that file is what gets pasted, so it is kept too
+sh("mkdir -p " .. q(work .. "/ln5") .. " && ln -s ../same/notes.txt " .. q(work .. "/ln5/notes.txt"))
+sh("rm -f " .. q(work .. "/same/notes (1).txt"))
+titles = {}
+msg = paste(work .. "/same", { work .. "/ln5/notes.txt" }, { "o" })
+check("Pasted 1 file(s) 0", msg .. " " .. #titles, "link to the taken file: pasted, unasked")
+check("N N", readf(work .. "/same/notes.txt") .. " " .. tostring(readf(work .. "/same/notes (1).txt")), "link to the taken file: both kept")
+
+-- a link that a later source leads through is not replaced: that source would paste the new file's text
+sh("mkdir -p " .. q(work .. "/ln3") .. " && ln -s ../ln/app.conf " .. q(work .. "/ln2/later.conf"))
+writef(work .. "/ln3/app.conf", "OTHER")
+msg = paste(work .. "/ln", { work .. "/ln3/app.conf", work .. "/ln2/later.conf" }, { "O" })
+check(true, msg:find("can't replace a link that a pasted item goes through", 1, true) ~= nil, "link a later source goes through: refused")
+check("CONF", readf(work .. "/ln/later.conf"), "link a later source goes through: right content pasted")
+check(true, sh("test -L " .. q(work .. "/ln/app.conf")), "link a later source goes through: link kept")
 
 -- 27) a clipboard entry with no name to paste ("file:///", ".../.") is reported, not dropped silently
 msg = paste(work .. "/b", { "/", work .. "/a/." })

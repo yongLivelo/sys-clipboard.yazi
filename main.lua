@@ -244,15 +244,21 @@ function M:paste()
 	-- file's parent folder, shared by its neighbours (looking up every item for every overwritten folder
 	-- took minutes), and a symlink itself, which can lead anywhere
 	local needed = {}
+	local sources = {}
 	for i, src in ipairs(paths) do
 		local source = src:gsub("/+$", "")
 		pasted[source] = true
+		sources[i] = source
 		local cha = fs.cha(Url(source))
 		if cha then
 			needed[cha.is_link and source or source:match("^.*/")] = i
 		end
 	end
-	local source_ids = self:file_ids(paths) -- once: reading them for every taken name took minutes
+	-- each source itself and, for a link, what it points to; once: reading them for every taken name took minutes
+	local source_ids = self:file_ids(sources)
+	for id in pairs(self:file_ids(sources, true)) do
+		source_ids[id] = true
+	end
 	for i, src in ipairs(paths) do
 		-- a folder can come as ".../dir/": drop the slash before taking the name
 		local source = src:gsub("/+$", "")
@@ -273,7 +279,8 @@ function M:paste()
 			elseif dest == source or (existing and (pasted[dest] or source_ids[next(self:file_ids({ dest }))])) then
 				-- pasted where it came from (also through a symlinked folder), onto another source of this
 				-- paste however written, or onto a copy this paste just made: keep both, as "name (1)"
-				-- (overwrite would move the source or that copy away)
+				-- (overwrite would move the source or that copy away). A link here to a source isn't that source:
+				-- overwriting moves only the link
 				dest = self:unique_name(cwd_url, name, self:is_dir(source))
 			elseif existing then
 				local choice = apply_all
@@ -287,9 +294,9 @@ function M:paste()
 					dest = self:unique_name(cwd_url, name, self:is_dir(source))
 				elseif choice == "overwrite" then
 					-- needed by this item or later ones (earlier ones are already copied) and there now, however
-					-- written or linked; only a folder (or a link to one) can hold them
+					-- written or linked; only a folder or a link can lead to them
 					local present = {}
-					local holder = self:is_dir(dest)
+					local holder = existing.is_link or existing.is_dir
 					for path, last in pairs(needed) do
 						present[path] = holder and last >= i and fs.cha(Url(path), true) ~= nil
 					end
@@ -302,10 +309,9 @@ function M:paste()
 					for path in pairs(needed) do
 						if present[path] and not fs.cha(Url(path), true) then
 							-- it went aside with dest: the copy would take it from the new dest, then trash it
-							table.insert(
-								errors,
-								name .. ": can't replace a folder with something inside it" .. self:restore(backup, dest)
-							)
+							local why = self:is_dir(backup) and "a folder with something inside it"
+								or "a link that a pasted item goes through"
+							table.insert(errors, name .. ": can't replace " .. why .. self:restore(backup, dest))
 							goto continue
 						end
 					end
@@ -406,19 +412,20 @@ function M:is_dir(path)
 	return cha ~= nil and cha.is_dir
 end
 
--- The files and folders at `paths` (missing ones left out) as a set of "device:inode", symlinks
--- followed: the same one has the same id through a symlinked folder or written as "dir//name".
+-- The files and folders at `paths` (missing ones left out) as a set of "device:inode": the same one
+-- has the same id through a symlinked folder or written as "dir//name". A symlink is itself unless `follow`.
 ---@param paths string[]
+---@param follow? boolean
 ---@return table<string, true>
-function M:file_ids(paths)
-	local args = { "-L", "-c", "%d:%i", "--" }
-	for _, p in ipairs(paths) do
-		table.insert(args, p)
-	end
-	local out = Command("stat"):arg(args):output() -- fails when any is missing, but prints the others
+function M:file_ids(paths, follow)
 	local ids = {}
-	for id in (out and out.stdout or ""):gmatch("[^\n]+") do
-		ids[id] = true
+	for first = 1, #paths, 400 do -- thousands of files don't fit in a command's arguments (2 MB)
+		local args = { follow and "-Lc" or "-c", "%d:%i", "--" }
+		table.move(paths, first, math.min(first + 399, #paths), #args + 1, args)
+		local out = Command("stat"):arg(args):output() -- fails when any is missing, but prints the others
+		for id in (out and out.stdout or ""):gmatch("[^\n]+") do
+			ids[id] = true
+		end
 	end
 	return ids
 end
