@@ -262,8 +262,8 @@ check("old.txt ", ls(work .. "/c/proj"), "failed read-only folder overwrite: old
 check("proj ", ls(work .. "/c"), "failed read-only folder overwrite: no backup left")
 check(true, msg:find("Failed to paste", 1, true) ~= nil, "failed read-only folder overwrite: error shown")
 
--- 7c) a drive that can't store extra permissions (ACLs) makes cp fail after copying everything: that
--- copy is kept; with any other error too, or cp killed, it is removed
+-- 7c) a drive that can't store extra permissions (ACLs) or owners makes cp fail after copying
+-- everything: that copy is kept; with any other error too, or cp killed, it is removed
 sh("mkdir -p " .. q(work .. "/cpbin") .. " " .. q(work .. "/acl"))
 writef(work .. "/acl-src.txt", "ACL")
 local function paste_with_cp(ending) -- the real copy, then this ending
@@ -278,6 +278,7 @@ local function paste_with_cp(ending) -- the real copy, then this ending
   return shown:match("^%a+") .. " " .. tostring(left)
 end
 check("Pasted ACL", paste_with_cp("exit 1"), "permissions not storable: copy kept")
+check("Pasted ACL", paste_with_cp("echo \"cp: failed to preserve ownership for 'x': Operation not supported\" >&2; exit 1"), "owner not storable: copy kept")
 check("Failed nil", paste_with_cp("echo \"cp: error writing 'x': No space left on device\" >&2; exit 1"), "permissions and another error: copy removed")
 check("Failed nil", paste_with_cp("kill -9 $$"), "cp killed after a permissions error: copy removed")
 
