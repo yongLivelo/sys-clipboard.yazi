@@ -48,6 +48,17 @@ local get_cwd = ya.sync(function(state)
 	end
 end)
 
+-- Set whether a paste is running, and return whether one already was: in one step, as yazi can run
+-- two pastes at once and the second would move the first one's half-made copy away.
+---@param state table
+---@param pasting boolean
+---@return boolean?
+local set_pasting = ya.sync(function(state, pasting)
+	local was = state.pasting
+	state.pasting = pasting
+	return was
+end)
+
 local M = {}
 
 -- yazi shows nothing at all for text that isn't valid UTF-8, which a file name may not be
@@ -84,7 +95,14 @@ function M:entry(job)
 	if job.args.action == "copy" then
 		return self:copy()
 	elseif job.args.action == "paste" then
-		return self:paste()
+		if set_pasting(true) then
+			return self:notify_warn("A paste is still running")
+		end
+		local ok, err = pcall(self.paste, self) -- a crash must not block every later paste
+		set_pasting(false)
+		if not ok then
+			error(err, 0)
+		end
 	else
 		return self:notify_error("Unknown action: " .. tostring(job.args.action))
 	end

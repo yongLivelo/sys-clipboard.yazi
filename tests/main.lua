@@ -58,12 +58,13 @@ _G.Url = function(p)
   return setmetatable({ path = tostring(p) }, UrlMeta)
 end
 local notes, titles, answers, emits = {}, {}, {}, {}
+local plugin_state = {} -- one table for every ya.sync call, as in yazi
 local cmd_prefix -- put before each stubbed command, e.g. a PATH with fake tools
 _G.cx = { active = { current = { cwd = work } } }
 _G.ya = {
   sync = function(fn)
     return function(...)
-      return fn({}, ...)
+      return fn(plugin_state, ...)
     end
   end,
   input = function(o) -- an answer is the typed text, or { text } when Esc is pressed after typing it
@@ -781,6 +782,21 @@ check(true, sh("test -L " .. q(work .. "/ln/app.conf")), "link a later source go
 -- 27) a clipboard entry with no name to paste ("file:///", ".../.") is reported, not dropped silently
 msg = paste(work .. "/b", { "/", work .. "/a/." })
 check(true, msg:find("Failed to paste", 1, true) ~= nil, "no name: reported")
+
+-- 28) a second paste while one runs is refused: it asked about the half-made copy, and "o" moved that away
+-- mid-copy. The next one works again, also after a paste that crashed
+local PASTE = { args = { action = "paste" } }
+notes = {}
+M.paste_linux = function()
+  M.paste_linux = function() return { "/" }, nil end
+  M:entry(PASTE)
+  error("crash")
+end
+check(false, (pcall(M.entry, M, PASTE)), "paste during a paste: a crash is still reported")
+check("A paste is still running", table.concat(notes, " | "), "paste during a paste: refused")
+notes = {}
+M:entry(PASTE)
+check(true, (notes[1] or ""):find("not a file or folder name", 1, true) ~= nil, "after a crashed paste: pastes again")
 
 -- without action-history installed, a paste records nothing (emitting to it would pop "Plugin load failed")
 os.remove(work .. "/yazi-config/plugins/action-history.yazi/main.lua")
