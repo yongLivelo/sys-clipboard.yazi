@@ -217,8 +217,17 @@ function M:paste()
 	-- dests made by this paste, and its sources: neither is ever replaced (a source overwritten by an
 	-- earlier item would go to the trash before its own turn)
 	local pasted = {}
-	for _, src in ipairs(paths) do
-		pasted[(src:gsub("/+$", ""))] = true
+	-- what must stay reachable for the items still to paste, as path -> last item that needs it: a
+	-- file's parent folder, shared by its neighbours (looking up every item for every overwritten folder
+	-- took minutes), and a symlink itself, which can lead anywhere
+	local needed = {}
+	for i, src in ipairs(paths) do
+		local source = src:gsub("/+$", "")
+		pasted[source] = true
+		local cha = fs.cha(Url(source))
+		if cha then
+			needed[cha.is_link and source or source:match("^.*/")] = i
+		end
 	end
 	local source_ids = self:file_ids(paths) -- once: reading them for every taken name took minutes
 	for i, src in ipairs(paths) do
@@ -254,12 +263,12 @@ function M:paste()
 				elseif choice == "rename" then
 					dest = self:unique_name(cwd_url, name, self:is_dir(source))
 				elseif choice == "overwrite" then
-					-- this item's source and later ones (earlier ones are already copied) that are there now,
-					-- however written or linked; only a folder (or a link to one) can hold them
+					-- needed by this item or later ones (earlier ones are already copied) and there now, however
+					-- written or linked; only a folder (or a link to one) can hold them
 					local present = {}
 					local holder = self:is_dir(dest)
-					for j = i, #paths do
-						present[j] = holder and fs.cha(Url(paths[j]), true) ~= nil
+					for path, last in pairs(needed) do
+						present[path] = holder and last >= i and fs.cha(Url(path), true) ~= nil
 					end
 					local mv_err
 					backup, mv_err = self:move_aside(dest)
@@ -267,8 +276,8 @@ function M:paste()
 						table.insert(errors, name .. ": cannot overwrite: " .. tostring(mv_err))
 						goto continue
 					end
-					for j = i, #paths do
-						if present[j] and not fs.cha(Url(paths[j]), true) then
+					for path in pairs(needed) do
+						if present[path] and not fs.cha(Url(path), true) then
 							-- it went aside with dest: the copy would take it from the new dest, then trash it
 							table.insert(
 								errors,

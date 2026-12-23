@@ -66,8 +66,12 @@ _G.ya = {
       return fn({}, ...)
     end
   end,
-  input = function()
-    return table.remove(answers, 1), 1
+  input = function() -- an answer is the typed text, or { text } when Esc is pressed after typing it
+    local answer = table.remove(answers, 1)
+    if type(answer) == "table" then
+      return answer[1], 2
+    end
+    return answer, 1
   end,
   notify = function(n)
     table.insert(notes, n.content)
@@ -79,6 +83,7 @@ _G.ya = {
   dbg = function() end,
   err = function() end,
 }
+local lookups = {} -- how many times each existing path was looked up
 _G.fs = {
   -- as yazi's: a symlink is itself (not a folder) unless `follow`
   cha = function(url, follow)
@@ -87,7 +92,8 @@ _G.fs = {
     if not link and not sh("test -e " .. q(p)) then
       return nil
     end
-    return { is_dir = not link and sh("test -d " .. q(p)) }
+    lookups[p] = (lookups[p] or 0) + 1
+    return { is_dir = not link and sh("test -d " .. q(p)), is_link = link }
   end,
 }
 local commands = {} -- every stubbed command, in order
@@ -278,6 +284,18 @@ writef(work .. "/b/y.txt", "OLDY")
 paste(work .. "/b", { work .. "/a/x.txt", work .. "/a/y.txt" }, { "O" })
 check("NEW NEWY", readf(work .. "/b/x.txt") .. " " .. readf(work .. "/b/y.txt"), "capital O with two files: both overwritten")
 
+-- "R" with several files renames them all: one answer, both old files kept
+sh("mkdir -p " .. q(work .. "/ra"))
+writef(work .. "/ra/x.txt", "OLD")
+writef(work .. "/ra/y.txt", "OLDY")
+paste(work .. "/ra", { work .. "/a/x.txt", work .. "/a/y.txt" }, { "R" })
+check("OLD OLDY", readf(work .. "/ra/x.txt") .. " " .. readf(work .. "/ra/y.txt"), "capital R with two files: old ones kept")
+check("x (1).txt x.txt y (1).txt y.txt ", ls(work .. "/ra"), "capital R with two files: both renamed")
+-- Esc after typing "o" is a skip, not that "o"
+msg = paste(work .. "/ra", { work .. "/a/x.txt" }, { { "o" } })
+check("Skipped 1 file(s)", msg, "Esc on a conflict: skipped")
+check("OLD", readf(work .. "/ra/x.txt"), "Esc on a conflict: old file kept")
+
 -- 13) two sources with the same name, "overwrite all": the second never replaces the first's copy (whose
 -- backup would share the first one's name in the trash), it is kept as "x (1).txt"
 sh("mkdir -p " .. q(work .. "/h") .. " " .. q(work .. "/c2"))
@@ -466,6 +484,14 @@ msg = paste(work .. "/n", { work .. "/o/x", work .. "/t/f.txt" }, { "O" })
 check("OTHER T", tostring(readf(work .. "/n/x/f.txt")) .. " " .. tostring(readf(work .. "/n/f.txt")), "overwrite symlinked folder, source in its target: both pasted")
 check(true, sh("test -L " .. q(work .. "/.trash/x.yazi-overwrite-bak")), "overwrite symlinked folder, source in its target: link in the trash")
 
+-- the same when the later source is a symlink outside that folder leading into it
+sh("rm -rf " .. q(work .. "/n") .. " " .. q(work .. "/o") .. " && mkdir -p " .. q(work .. "/n/x") .. " " .. q(work .. "/o/x"))
+writef(work .. "/n/x/f.txt", "F")
+sh("ln -s ../n/x/f.txt " .. q(work .. "/o/link"))
+msg = paste(work .. "/n", { work .. "/o/x", work .. "/o/link" }, { "O" })
+check("F F", tostring(readf(work .. "/n/x/f.txt")) .. " " .. tostring(readf(work .. "/n/link")), "overwrite folder a later symlink source leads into: untouched and pasted")
+check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite folder a later symlink source leads into: refused")
+
 -- 25b) a folder holding a source already pasted earlier in the same paste can be overwritten: that
 -- source is copied, nothing of this paste is lost (it was refused as "something inside it")
 sh("mkdir -p " .. q(work .. "/w/d") .. " " .. q(work .. "/x/d"))
@@ -493,18 +519,19 @@ M:copy()
 M.run_command = real_run
 check("Run command failed: wl-copy not found", table.concat(notes, " | "), "copy tool missing: names it")
 
--- copy hands every yanked file to wl-copy as a link, typed as a file list, with stdout and stderr on
+-- copy hands every yanked local file to wl-copy as a link, typed as a file list, with stdout and stderr on
 -- NULL: wl-copy stays in the background holding them, so a pipe would hang the copy
 sh("mkdir -p " .. q(work .. "/bin"))
 writef(work .. "/bin/wl-copy", "#!/bin/sh\necho \"$@\" >" .. q(work .. "/wl.args") .. "\ncat >" .. q(work .. "/wl.in") .. "\n")
 sh("chmod +x " .. q(work .. "/bin/wl-copy"))
-_G.cx.yanked = { { url = { path = "/y/a b.txt", is_regular = true } }, { url = { path = "/y/é.txt", is_regular = true } } }
+_G.cx.yanked = { { url = { path = "/y/a b.txt", is_regular = true } }, { url = { path = "/y/é.txt", is_search = true } },
+  { url = { path = "/y/remote.txt", is_regular = false } } } -- sftp://: that path isn't this machine's file
 notes = {}
 cmd_prefix = "PATH=" .. q(work .. "/bin") .. ":\"$PATH\" "
 M:copy()
 cmd_prefix = nil
 check("", table.concat(notes, " | "), "copy: no error")
-check("file:///y/a%20b.txt\r\nfile:///y/%C3%A9.txt\r\n", readf(work .. "/wl.in"), "copy: every file sent")
+check("file:///y/a%20b.txt\r\nfile:///y/%C3%A9.txt\r\n", readf(work .. "/wl.in"), "copy: every local file sent, no remote one")
 check("-t text/uri-list\n", readf(work .. "/wl.args"), "copy: sent as a file list")
 check("null null", tostring(commands[#commands].stdio.stdout) .. " " .. tostring(commands[#commands].stdio.stderr), "copy: stdout and stderr on NULL")
 
@@ -521,10 +548,10 @@ check(nil, readf(work .. "/b/shot.png"), "frozen image read: no partial image le
 
 -- 26d) a clipboard image saved over a file: the old file goes to the trash; when the save fails it is
 -- put back
-local function paste_image_over(fake_timeout)
+local function paste_image_over(fake_timeout, replies)
   writef(work .. "/b/shot.png", "OLD")
   writef(work .. "/bin/timeout", "#!/bin/sh\n" .. fake_timeout .. "\n") -- stays executable
-  notes, answers = {}, { "shot.png", "o" }
+  notes, answers = {}, replies or { "shot.png", "o" }
   local real_detect = M.detect_clipboard_image
   M.detect_clipboard_image = function()
     return "wayland", "image/png", "png"
@@ -546,6 +573,26 @@ check("OLD", readf(work .. "/b/shot.png"), "failed image overwrite: original res
 check(nil, readf(work .. "/b/shot.png.yazi-overwrite-bak"), "failed image overwrite: no backup left")
 check(nil, readf(trashed), "failed image overwrite: original not trashed")
 
+-- Esc on the image's name saves nothing
+check("", paste_image_over("printf IMG", { { "esc.png" } }), "Esc on the image name: no message")
+check(nil, readf(work .. "/b/esc.png"), "Esc on the image name: nothing saved")
+-- the image type is picked from the clipboard's list, which also names other types
+check("image/png png", table.concat({ M:match_image_mime("text/html\nimage/png\n") }, " "), "image type: found in the list")
+check(nil, (M:match_image_mime("text/html\ntext/plain\n")), "image type: none in the list")
+
+-- 26d2) something already at the target when the write starts (made by another program meanwhile) is
+-- never written over, nor removed as a failed write's leftover
+writef(work .. "/b/taken", "THEIRS")
+check(false, (M:copy_path(work .. "/a/x.txt", work .. "/b/taken")), "copy onto a taken path: refused")
+check("THEIRS", readf(work .. "/b/taken"), "copy onto a taken path: file kept")
+check(false, (M:copy_path(work .. "/a/missing", work .. "/b/taken")), "failing copy onto a taken path: refused")
+check("THEIRS", readf(work .. "/b/taken"), "failing copy onto a taken path: file kept")
+writef(work .. "/bin/timeout", "#!/bin/sh\nprintf IMG\n")
+cmd_prefix = "PATH=" .. q(work .. "/bin") .. ":\"$PATH\" "
+check(false, (M:save_clipboard_image("wayland", "image/png", work .. "/b/taken")), "image onto a taken path: refused")
+cmd_prefix = nil
+check("THEIRS", readf(work .. "/b/taken"), "image onto a taken path: file kept")
+
 -- 26e) sources are read once, not again for every taken name (1000 files over existing ones took minutes)
 sh("mkdir -p " .. q(work .. "/m1") .. " " .. q(work .. "/m2"))
 local many = {}
@@ -563,6 +610,16 @@ for _, c in ipairs(commands) do
   end
 end
 check(1, reads, "many taken names: each source read once")
+
+-- nor is each one looked up again for every overwritten folder (500 folders took over 30 s)
+many = {}
+for i = 1, 5 do
+  many[i] = work .. "/m3/" .. i
+  sh("mkdir -p " .. q(many[i]) .. " " .. q(work .. "/m4/" .. i))
+end
+lookups = {}
+check("Pasted 5 file(s)", paste(work .. "/m4", many, { "O" }), "many taken folders: overwritten")
+check(lookups[many[1]], lookups[many[5]], "many taken folders: the last looked up no more than the first")
 
 -- 27) a clipboard entry with no name to paste ("file:///", ".../.") is reported, not dropped silently
 msg = paste(work .. "/b", { "/", work .. "/a/." })
