@@ -100,8 +100,8 @@ function M:entry(job)
 		end
 		local ok, err = pcall(self.paste, self) -- a crash must not block every later paste
 		set_pasting(false)
-		if not ok then
-			error(err, 0)
+		if not ok then -- yazi itself shows nothing, only a failed task in its list
+			self:notify_error("Paste failed: " .. tostring(err))
 		end
 	else
 		return self:notify_error("Unknown action: " .. tostring(job.args.action))
@@ -222,10 +222,16 @@ function M:run_command(program, args, opts)
 	if opts.allow_failure then
 		return output, nil
 	end
+	local why = output and output.stderr:gsub("%s+$", "") or ""
 	if output then
-		ya.err("Clipboard", program .. " failed", status and status.code, output.stdout, output.stderr)
+		ya.err("Clipboard", program .. " failed", status and status.code, output.stdout, why)
 	end
-	return nil, "Run command failed: " .. program .. " exited with code " .. tostring(status and status.code)
+	return nil,
+		"Run command failed: "
+			.. program
+			.. " exited with code "
+			.. tostring(status and status.code)
+			.. (why ~= "" and ": " .. why or "")
 end
 
 ---@return nil
@@ -254,6 +260,7 @@ function M:paste()
 	local errors = {}
 	local kept = {} -- pasted fine, but the replaced file couldn't go to the trash
 	local replaced = {} -- overwritten originals now in the trash, so undo can put them back
+	local backups = {} -- names move_aside gave out: one in the trash is free here, but undo finds it by that name
 	local apply_all = nil
 	-- dests made by this paste, and its sources: neither is ever replaced (a source overwritten by an
 	-- earlier item would go to the trash before its own turn)
@@ -277,6 +284,7 @@ function M:paste()
 	for id in pairs(self:file_ids(sources, true)) do
 		source_ids[id] = true
 	end
+	local fresh = {} -- copies made here whose ids aren't in source_ids yet
 	for i, src in ipairs(paths) do
 		-- a folder can come as ".../dir/": drop the slash before taking the name
 		local source = src:gsub("/+$", "")
@@ -289,6 +297,12 @@ function M:paste()
 
 			local existing = fs.cha(dest_url)
 			local backup = nil
+			if existing then -- on a drive that ignores case it can be a copy made here: "README.md" after "Readme.md"
+				for id in pairs(self:file_ids(fresh)) do
+					source_ids[id] = true
+				end
+				fresh = {}
+			end
 			if self:is_dir(source) and self:is_inside(cwd, source) then
 				-- inside itself: the copy would land inside the folder being copied (resolved: a symlinked
 				-- subfolder pointing elsewhere is not inside it)
@@ -319,7 +333,7 @@ function M:paste()
 						present[path] = holder and last >= i and fs.cha(Url(path), true) ~= nil
 					end
 					local mv_err
-					backup, mv_err = self:move_aside(dest)
+					backup, mv_err = self:move_aside(dest, backups)
 					if not backup then
 						table.insert(errors, name .. ": cannot overwrite: " .. tostring(mv_err))
 						goto continue
@@ -341,6 +355,7 @@ function M:paste()
 				copied = copied + 1
 				pasted[dest] = true
 				table.insert(created_paths, dest)
+				table.insert(fresh, dest)
 				local note = backup and self:trash_backup(backup)
 				if note then
 					table.insert(kept, name .. ": " .. note)
@@ -382,45 +397,40 @@ function M:paste()
 		self:notify_warn(table.concat(kept, "\n"))
 	end
 	if #errors > 0 then
-		self:notify_error("Failed to paste:\n" .. table.concat(errors, "\n"))
+		self:notify_error("Failed to paste " .. #errors .. " item(s):\n" .. table.concat(errors, "\n"))
 	end
 end
+
+local CHOICES = { o = "overwrite", r = "rename", s = "skip" }
 
 ---@param name string
 ---@param multiple boolean
 ---@return ClipboardConflictChoice choice
 ---@return ClipboardConflictChoice? apply_all
 function M:ask_conflict(name, multiple)
-	local prompt = shown(name) .. " exists: (o)verwrite (r)ename (s)kip"
-	if multiple then
-		prompt = prompt .. " (O/R/S=apply to all)"
+	-- the choices first: the terminal's edge cuts off a long name, and a box showing only a name looks like
+	-- a prompt for a new one
+	local label = shown(name)
+	if utf8.len(label) > 36 then -- keep its end: names alike at the start would ask the same question
+		label = label:sub(1, utf8.offset(label, 11) - 1) .. "…" .. label:sub((utf8.offset(label, -25)))
 	end
+	local prompt = "(o)verwrite (r)ename (s)kip"
+		.. (multiple and " (O/R/S=all)" or "")
+		.. ": "
+		.. label
+		.. " exists"
 	local value, event = ya.input({
 		title = prompt,
 		pos = { "center", w = #prompt + 4 },
 	})
-	if event ~= 1 or not value or value == "" then
+	local typed = event == 1 and value or ""
+	local choice = CHOICES[typed:sub(1, 1):lower()]
+	-- only the letter or the whole word: a file name typed here ("other.pdf") doesn't mean overwrite
+	if not choice or (#typed > 1 and typed:lower() ~= choice) then
 		return "skip", nil
 	end
-	local typed = value:sub(1, 1)
-	local c = typed:lower() -- a capital with one file still means that choice, not skip
-	local apply_all = nil
-	if multiple and typed ~= c then
-		if c == "o" then
-			apply_all = "overwrite"
-		elseif c == "r" then
-			apply_all = "rename"
-		elseif c == "s" then
-			apply_all = "skip"
-		end
-	end
-	if c == "o" then
-		return "overwrite", apply_all
-	elseif c == "r" then
-		return "rename", apply_all
-	else
-		return "skip", apply_all
-	end
+	-- a capital with one file still means that choice, not skip
+	return choice, multiple and typed:find("^%u") and choice or nil
 end
 
 ---@param path string
@@ -492,14 +502,24 @@ end
 
 -- Move an existing dest aside before overwriting it, so a failed write can put it back.
 ---@param dest string
+---@param used? table<string, true> backups of this paste, never reused: two long names can be cut to the same one
 ---@return string? backup
 ---@return string? err
-function M:move_aside(dest)
-	local backup = dest .. ".yazi-overwrite-bak"
+function M:move_aside(dest, used)
+	used = used or {}
+	-- a name holds 255 bytes at most, 245 in the trash (it adds ".trashinfo"): cut a long one between two
+	-- characters (undo needs valid UTF-8), leaving room for our suffix
+	local dir, name = dest:match("^(.*/)(.*)$")
+	local len = math.min(#name, 220)
+	while len > 0 and len < #name and name:find("^[\x80-\xbf]", len + 1) do
+		len = len - 1
+	end
+	local base = dir .. name:sub(1, len) .. ".yazi-overwrite-bak"
+	local backup = base
 	local n = 0
-	while fs.cha(Url(backup)) do
+	while used[backup] or fs.cha(Url(backup)) do
 		n = n + 1
-		backup = dest .. ".yazi-overwrite-bak-" .. tostring(n)
+		backup = base .. "-" .. tostring(n)
 	end
 	-- no-clobber move; also fail if source still exists (mv -n exits 0 on some systems)
 	local out = Command("sh"):arg({
@@ -510,6 +530,7 @@ function M:move_aside(dest)
 		dest,
 	}):output()
 	if out and out.status and out.status.success then
+		used[backup] = true
 		return backup, nil
 	end
 	return nil, (out and out.stderr ~= "" and out.stderr) or "move failed"
@@ -614,9 +635,9 @@ function M:parse_uri_list(text)
 	for line in text:gmatch("[^\r\n]+") do
 		if line:sub(1, 1) ~= "#" then
 			-- file:///path, file://host/path, or file:/path (no host part, as some apps write it)
-			local host, path = "", line:match("^file:(/.+)")
+			local host, path = "", line:match("^file:(/.*)")
 			if path and path:sub(1, 2) == "//" then
-				host, path = path:match("^//([^/]*)(/.+)")
+				host, path = path:match("^//([^/]*)(/.*)")
 			end
 			-- a file on another machine (file://otherhost/...) isn't here to copy; host names ignore case
 			host = host and host:lower()
@@ -627,6 +648,7 @@ function M:parse_uri_list(text)
 				path = path:gsub("%%(%x%x)", function(hex)
 					return string.char(tonumber(hex, 16))
 				end)
+				path = path:gsub("//+", "/") -- yazi takes "dir://f" for an address of its own and fails
 				table.insert(paths, path)
 			end
 		end
@@ -696,8 +718,8 @@ function M:save_clipboard_image(backend, mime, dest)
 	local cmd_str = NEW_PATH_ONLY
 		.. BACKENDS[backend].image
 		.. [[ > "$2" && [ -s "$2" ] || { e=$?; rm -f -- "$2"; exit $e; }]]
-	local _, err = self:run_command("sh", { "-c", cmd_str, "--", mime, dest })
-	if err and err:find("code 124$") then
+	local _, err = self:run_command("sh", { "-c", cmd_str, "sh", mime, dest })
+	if err and err:find("exited with code 124%f[%D]") then
 		err = NO_ANSWER
 	end
 	return err == nil, err

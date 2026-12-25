@@ -120,8 +120,8 @@ _G.Command = setmetatable({ NULL = "null", PIPED = "piped" }, { __call = functio
     for _, a in ipairs(self.args) do
       cmd = cmd .. " " .. q(tostring(a))
     end
-    local ok, _, code = os.execute((cmd_prefix or "") .. cmd .. (self.input and " <" .. q(work .. "/.stdin") or "") .. " >" .. q(work .. "/.stdout") .. " 2>/dev/null")
-    return { status = { success = ok == true or ok == 0, code = code }, stdout = readf(work .. "/.stdout"), stderr = "" }
+    local ok, _, code = os.execute((cmd_prefix or "") .. cmd .. (self.input and " <" .. q(work .. "/.stdin") or "") .. " >" .. q(work .. "/.stdout") .. " 2>" .. q(work .. "/.stderr"))
+    return { status = { success = ok == true or ok == 0, code = code }, stdout = readf(work .. "/.stdout"), stderr = readf(work .. "/.stderr") }
   end
   function t:stdout(v)
     self.stdio.stdout = v
@@ -337,6 +337,24 @@ writef(work .. "/b/x.txt", "OLD")
 writef(work .. "/b/y.txt", "OLDY")
 paste(work .. "/b", { work .. "/a/x.txt", work .. "/a/y.txt" }, { "O" })
 check("NEW NEWY", readf(work .. "/b/x.txt") .. " " .. readf(work .. "/b/y.txt"), "capital O with two files: both overwritten")
+check("(o)verwrite (r)ename (s)kip (O/R/S=all): x.txt exists", titles[#titles], "question with two files: the choices come first")
+
+-- 12b) the question starts with its choices: after a long name they were cut off at the terminal's edge, which
+-- left what looks like a prompt for a new name, and a name typed there ("other.pdf") overwrote the file
+writef(work .. "/b/x.txt", "OLD")
+msg = paste(work .. "/b", { work .. "/a/x.txt" }, { "other.pdf" })
+check("(o)verwrite (r)ename (s)kip: x.txt exists", titles[#titles], "question: the choices come first")
+check("Skipped 1 file(s)", msg, "a file name typed as the answer: skipped")
+check("OLD", readf(work .. "/b/x.txt"), "a file name typed as the answer: old file kept")
+paste(work .. "/b", { work .. "/a/x.txt" }, { "overwrite" })
+check("NEW", readf(work .. "/b/x.txt"), "a whole word as the answer: overwritten")
+
+-- a long name keeps its end in the question: "... week 01.pdf" and "... week 02.pdf" asked the same one
+local long = "Lecture notes on distributed systems - week 01.pdf"
+writef(work .. "/a/" .. long, "NEW")
+writef(work .. "/b/" .. long, "OLD")
+paste(work .. "/b", { work .. "/a/" .. long }, { "s" })
+check("(o)verwrite (r)ename (s)kip: Lecture no…ted systems - week 01.pdf exists", titles[#titles], "question: a long name keeps its end")
 
 -- "R" with several files renames them all: one answer, both old files kept
 sh("mkdir -p " .. q(work .. "/ra"))
@@ -350,6 +368,42 @@ msg = paste(work .. "/ra", { work .. "/a/x.txt" }, { { "o" } })
 check("Skipped 1 file(s)", msg, "Esc on a conflict: skipped")
 check("OLD", readf(work .. "/ra/x.txt"), "Esc on a conflict: old file kept")
 
+-- 12c) a name too long for our suffix (255 bytes at most) can be overwritten too: its backup's name is cut
+-- between two characters (undo needs valid UTF-8), short enough for the trash to add ".trashinfo"
+long = "a" .. ("\u{e9}"):rep(120) .. ".txt"
+writef(work .. "/a/" .. long, "NEW")
+writef(work .. "/b/" .. long, "OLD")
+msg = paste(work .. "/b", { work .. "/a/" .. long }, { "o" })
+check("Pasted 1 file(s)", msg, "long name: overwritten")
+check("NEW", readf(work .. "/b/" .. long), "long name: replaced")
+local bak = emits[#emits]:match("\t" .. work:gsub("%p", "%%%0") .. "/b/([^/]+%.yazi%-overwrite%-bak)'$") or ""
+check("OLD", readf(work .. "/.trash/" .. bak), "long name: old file in the trash under the recorded name")
+check(true, #bak <= 245 and utf8.len(bak) ~= nil, "long name: backup's name fits the trash and is valid UTF-8")
+os.remove(work .. "/b/" .. long)
+-- two such names alike up to the cut, in one paste: with one backup name for both, undo put the second file's
+-- original back under the first one's name and left the first one's in the trash
+local pair, baks = {}, {}
+for i = 1, 2 do
+  local name = ("\u{e9}"):rep(115) .. i
+  pair[i] = work .. "/a/" .. name
+  writef(pair[i], "NEW")
+  writef(work .. "/b/" .. name, "OLD" .. i)
+end
+paste(work .. "/b", pair, { "O" })
+for path in emits[#emits]:gmatch("\t([^\n']+)") do
+  table.insert(baks, readf(work .. "/.trash/" .. path:match("[^/]+$")))
+end
+check("OLD1 OLD2", table.concat(baks, " "), "two long names alike up to the cut: each original recorded under its own name")
+os.remove(work .. "/b/" .. pair[1]:match("[^/]+$"))
+os.remove(work .. "/b/" .. pair[2]:match("[^/]+$"))
+-- one that is no valid UTF-8 at all has nowhere to cut: it must not search forever
+long = ("\x80"):rep(240)
+writef(work .. "/a/" .. long, "NEW")
+writef(work .. "/b/" .. long, "OLD")
+paste(work .. "/b", { work .. "/a/" .. long }, { "o" })
+check("NEW", readf(work .. "/b/" .. long), "long non-UTF-8 name: replaced")
+os.remove(work .. "/b/" .. long)
+
 -- 13) two sources with the same name, "overwrite all": the second never replaces the first's copy (whose
 -- backup would share the first one's name in the trash), it is kept as "x (1).txt"
 sh("mkdir -p " .. q(work .. "/h") .. " " .. q(work .. "/c2"))
@@ -358,6 +412,22 @@ writef(work .. "/h/x.txt", "OLD")
 paste(work .. "/h", { work .. "/a/x.txt", work .. "/c2/x.txt" }, { "O" })
 check("NEW C2", readf(work .. "/h/x.txt") .. " " .. tostring(readf(work .. "/h/x (1).txt")), "same name twice: both kept")
 check("x (1).txt x.txt ", ls(work .. "/h"), "same name twice: no extra backup")
+
+-- 13b) on a drive that ignores case, "README.md" is taken by the copy of "Readme.md" this paste just made: with
+-- "overwrite all" that copy went to the trash, and "Pasted 2 file(s)" left one. Here a hard link stands in for
+-- the second spelling
+sh("mkdir -p " .. q(work .. "/ci"))
+writef(work .. "/ci/z.txt", "OLD")
+local plain_copy = M.copy_path
+M.copy_path = function(self, src, dest)
+  local ok, err = plain_copy(self, src, dest)
+  sh("ln " .. q(work .. "/ci/x.txt") .. " " .. q(work .. "/ci/y.txt") .. " 2>/dev/null")
+  return ok, err
+end
+writef(work .. "/a/z.txt", "NEWZ")
+paste(work .. "/ci", { work .. "/a/z.txt", work .. "/a/x.txt", work .. "/a/y.txt" }, { "O" })
+M.copy_path = plain_copy
+check("NEWZ NEW NEWY", readf(work .. "/ci/z.txt") .. " " .. readf(work .. "/ci/x.txt") .. " " .. tostring(readf(work .. "/ci/y (1).txt")), "two spellings of one name: both copies kept")
 
 -- 14) a folder renamed keeps its whole name: "my.dir (1)", not "my (1).dir"
 sh("mkdir -p " .. q(work .. "/src2/my.dir") .. " " .. q(work .. "/i/my.dir"))
@@ -478,12 +548,12 @@ check(true, msg:find("Not recorded for undo", 1, true) ~= nil, "non-UTF-8 name: 
 sh("mkdir -p " .. q(work .. "/.trash") .. " && chmod 555 " .. q(work .. "/.trash"))
 msg = paste(work .. "/b", { work .. "/a/caf\xe9.txt" }, { "o" })
 sh("chmod 755 " .. q(work .. "/.trash"))
-check("caf?.txt exists: (o)verwrite (r)ename (s)kip", titles[#titles], "non-UTF-8 name: question shown")
+check("(o)verwrite (r)ename (s)kip: caf?.txt exists", titles[#titles], "non-UTF-8 name: question shown")
 check(true, msg:find("caf?.txt.yazi-overwrite-bak", 1, true) ~= nil, "non-UTF-8 name: kept-file warning shown")
 sh("mkdir -p " .. q(work .. "/bad") .. " && chmod 000 " .. q(work .. "/a/caf\xe9.txt"))
 msg = paste(work .. "/bad", { work .. "/a/caf\xe9.txt" })
 sh("chmod 644 " .. q(work .. "/a/caf\xe9.txt"))
-check(true, msg:find("Failed to paste:\ncaf?.txt", 1, true) ~= nil, "non-UTF-8 name: error shown")
+check(true, msg:find("Failed to paste 1 item(s):\ncaf?.txt", 1, true) ~= nil, "non-UTF-8 name: error shown")
 
 -- 23) clipboard reads go through `timeout`; one cut off says the clipboard didn't answer
 local real_run = M.run_command
@@ -500,6 +570,11 @@ check(true, (perr or ""):find("didn't answer", 1, true) ~= nil, "hung clipboard:
 -- 24) file:/path (no host part) is a local path; host names ignore case
 got = M:parse_uri_list("file:/e\r\nfile://" .. host:upper() .. "/f\r\nfile://LocalHost/g\r\n")
 check("/e /f /g", table.concat(got, " "), "uri forms: file:/path and host case")
+
+-- "file:///" is reported as not a file (it was dropped without a word); "//" is one slash: yazi takes
+-- "dir://f" for an address of its own, and the whole paste crashed
+got = M:parse_uri_list("file:///\r\nfile:///dir%3A//f.txt\r\nfile:////h\r\n")
+check("/ /dir:/f.txt /h", table.concat(got, " "), "uri forms: / alone and doubled slashes")
 
 -- 24b) a path sent to other apps as a file:// link reads back as the same path
 check("file:///a%20b%25%C3%A9%23.txt", M:path_to_file_uri("/a b%é#.txt"), "file link: special characters coded")
@@ -684,6 +759,17 @@ check(true, msg:find("Image paste failed", 1, true) ~= nil, "empty image: error 
 check("OLD", readf(work .. "/b/shot.png"), "empty image: original restored")
 check(nil, readf(trashed), "empty image: original not trashed")
 
+-- a failed save says why, not only "sh exited with code 1"
+sh("mkdir -p " .. q(work .. "/noimg") .. " && chmod 555 " .. q(work .. "/noimg"))
+writef(work .. "/bin/timeout", "#!/bin/sh\nprintf IMG\n")
+cmd_prefix = "PATH=" .. q(work .. "/bin") .. ":\"$PATH\" "
+_, ierr = M:save_clipboard_image("wayland", "image/png", work .. "/noimg/shot.png")
+check(true, (ierr or ""):find("Permission denied", 1, true) ~= nil, "image into a read-only folder: says why")
+writef(work .. "/bin/timeout", "#!/bin/sh\necho late >&2; exit 124\n")
+_, ierr = M:save_clipboard_image("wayland", "image/png", work .. "/b/late.png")
+check(true, (ierr or ""):find("didn't answer", 1, true) ~= nil, "frozen image read that printed something: says the clipboard didn't answer")
+cmd_prefix = nil
+
 -- Esc on the image's name saves nothing
 check("", paste_image_over("printf IMG", { { "esc.png" } }), "Esc on the image name: no message")
 check(nil, readf(work .. "/b/esc.png"), "Esc on the image name: nothing saved")
@@ -792,8 +878,9 @@ M.paste_linux = function()
   M:entry(PASTE)
   error("crash")
 end
-check(false, (pcall(M.entry, M, PASTE)), "paste during a paste: a crash is still reported")
-check("A paste is still running", table.concat(notes, " | "), "paste during a paste: refused")
+pcall(M.entry, M, PASTE)
+check("A paste is still running", notes[1], "paste during a paste: refused")
+check(true, (notes[2] or ""):find("Paste failed: .*crash") ~= nil, "crashed paste: says so (yazi shows nothing)")
 notes = {}
 M:entry(PASTE)
 check(true, (notes[1] or ""):find("not a file or folder name", 1, true) ~= nil, "after a crashed paste: pastes again")
