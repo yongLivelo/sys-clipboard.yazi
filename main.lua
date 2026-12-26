@@ -86,6 +86,10 @@ local BACKENDS = {
 	},
 }
 local NO_ANSWER = "the clipboard didn't answer (the app holding it may be frozen)"
+-- what a write says when another file (from a second yazi window, say) took its name: the paste then asks about that one
+local TAKEN = "another file took the name meanwhile"
+local TRIES = 5 -- then that is an error: never copy the same file for ever
+local KEPT = "couldn't trash the replaced file, kept it at "
 
 ---@param job ClipboardJob
 ---@return nil
@@ -240,14 +244,19 @@ function M:paste()
 	if not cwd then
 		return self:notify_error("Can't paste here: not a local folder")
 	end
-	local paths, err = self:paste_linux()
+	local paths, err, others = self:paste_linux()
 	if err == "Unknown display server" then
 		return -- no clipboard to paste from
 	end
 	if err then
 		return self:notify_error("Paste failed: " .. err)
 	end
-	if not paths or #paths == 0 then
+	local errors = {}
+	for _, uri in ipairs(others or {}) do
+		table.insert(errors, uri .. ": not a local file")
+	end
+	-- a browser can offer an image together with its web address: the image is meant
+	if not paths or #paths == 0 and (#errors == 0 or self:detect_clipboard_image()) then
 		return self:paste_image(cwd)
 	end
 
@@ -257,10 +266,9 @@ function M:paste()
 	local copied = 0
 	local skipped = 0
 	local created_paths = {}
-	local errors = {}
 	local kept = {} -- pasted fine, but the replaced file couldn't go to the trash
 	local replaced = {} -- overwritten originals now in the trash, so undo can put them back
-	local backups = {} -- names move_aside gave out: one in the trash is free here, but undo finds it by that name
+	local backups = {} -- their names, not to be used twice: one in the trash is free here, but undo finds it by that name
 	local apply_all = nil
 	-- dests made by this paste, and its sources: neither is ever replaced (a source overwritten by an
 	-- earlier item would go to the trash before its own turn)
@@ -293,6 +301,9 @@ function M:paste()
 			table.insert(errors, src .. ": not a file or folder name")
 		else
 			local dest_url = cwd_url:join(name)
+			local choice, tries = nil, 0
+			::again::
+			tries = tries + 1
 			local dest = tostring(dest_url)
 
 			local existing = fs.cha(dest_url)
@@ -315,7 +326,7 @@ function M:paste()
 				-- overwriting moves only the link
 				dest = self:unique_name(cwd_url, name, self:is_dir(source))
 			elseif existing then
-				local choice = apply_all
+				choice = choice or apply_all
 				if not choice then
 					choice, apply_all = self:ask_conflict(name, #paths > 1)
 				end
@@ -325,50 +336,40 @@ function M:paste()
 				elseif choice == "rename" then
 					dest = self:unique_name(cwd_url, name, self:is_dir(source))
 				elseif choice == "overwrite" then
-					-- needed by this item or later ones (earlier ones are already copied) and there now, however
-					-- written or linked; only a folder or a link can lead to them
-					local present = {}
-					local holder = existing.is_link or existing.is_dir
-					for path, last in pairs(needed) do
-						present[path] = holder and last >= i and fs.cha(Url(path), true) ~= nil
-					end
-					local mv_err
-					backup, mv_err = self:move_aside(dest, backups)
-					if not backup then
-						table.insert(errors, name .. ": cannot overwrite: " .. tostring(mv_err))
-						goto continue
-					end
-					for path in pairs(needed) do
-						if present[path] and not fs.cha(Url(path), true) then
-							-- it went aside with dest: the copy would take it from the new dest, then trash it
-							local why = self:is_dir(backup) and "a folder with something inside it"
-								or "a link that a pasted item goes through"
-							table.insert(errors, name .. ": can't replace " .. why .. self:restore(backup, dest))
+					backup = self:backup_name(dest, backups)
+					if existing.is_link or existing.is_dir then -- only these can lead to something still to paste
+						local wanted = {} -- by this item or later ones (earlier ones are already copied), and there now
+						for path, last in pairs(needed) do
+							if last >= i and fs.cha(Url(path), true) then
+								table.insert(wanted, path)
+							end
+						end
+						local why = self:cannot_replace(dest, backup, wanted)
+						if why then
+							table.insert(errors, name .. ": " .. why)
 							goto continue
 						end
 					end
 				end
 			end
 
-			local ok, copy_err = self:copy_path(src, dest)
-			if ok then
+			local ok, copy_err, old = self:copy_path(src, dest, backup)
+			if copy_err == TAKEN and tries < TRIES then
+				goto again
+			elseif ok then
 				copied = copied + 1
 				pasted[dest] = true
 				table.insert(created_paths, dest)
 				table.insert(fresh, dest)
-				local note = backup and self:trash_backup(backup)
-				if note then
-					table.insert(kept, name .. ": " .. note)
-				elseif backup then
+				if old == "kept" then
+					table.insert(kept, name .. ": " .. KEPT .. backup)
+				elseif old == "trashed" then
+					backups[backup] = true
 					table.insert(replaced, dest .. "\t" .. backup)
 				end
 			else
-				local msg = tostring(copy_err)
-				if backup then
-					msg = msg .. self:restore(backup, dest)
-				end
-				ya.err("Clipboard", "copy failed", src, msg)
-				table.insert(errors, name .. ": " .. msg)
+				ya.err("Clipboard", "copy failed", src, copy_err)
+				table.insert(errors, name .. ": " .. copy_err)
 			end
 			::continue::
 		end
@@ -500,70 +501,116 @@ function M:unique_name(cwd_url, name, is_dir)
 	end
 end
 
--- Move an existing dest aside before overwriting it, so a failed write can put it back.
----@param dest string
----@param used? table<string, true> backups of this paste, never reused: two long names can be cut to the same one
----@return string? backup
----@return string? err
-function M:move_aside(dest, used)
-	used = used or {}
-	-- a name holds 255 bytes at most, 245 in the trash (it adds ".trashinfo"): cut a long one between two
-	-- characters (undo needs valid UTF-8), leaving room for our suffix
-	local dir, name = dest:match("^(.*/)(.*)$")
-	local len = math.min(#name, 220)
+-- A name in the folder of `path`: its own, cut to at most `len` bytes between two characters (undo needs valid
+-- UTF-8), and `suffix`. A name holds 255 bytes, 245 in the trash (it adds ".trashinfo").
+---@param path string
+---@param len integer
+---@param suffix string
+---@return string
+local function beside(path, len, suffix)
+	local dir, name = path:match("^(.*/)(.*)$")
+	len = math.min(#name, len)
 	while len > 0 and len < #name and name:find("^[\x80-\xbf]", len + 1) do
 		len = len - 1
 	end
-	local base = dir .. name:sub(1, len) .. ".yazi-overwrite-bak"
+	return dir .. name:sub(1, len) .. suffix
+end
+
+-- Where the file an overwrite replaces is moved: a free name beside it, and none of `used` (two long names can be
+-- cut to the same one).
+---@param dest string
+---@param used? table<string, true>
+---@return string
+function M:backup_name(dest, used)
+	local base = beside(dest, 220, ".yazi-overwrite-bak")
 	local backup = base
 	local n = 0
-	while used[backup] or fs.cha(Url(backup)) do
+	while used and used[backup] or fs.cha(Url(backup)) do
 		n = n + 1
 		backup = base .. "-" .. tostring(n)
 	end
-	-- no-clobber move; also fail if source still exists (mv -n exits 0 on some systems)
-	local out = Command("sh"):arg({
-		"-c",
-		'[ ! -e "$1" ] && [ ! -L "$1" ] && mv -- "$2" "$1" && [ ! -e "$2" ] && [ ! -L "$2" ]',
-		"sh",
-		backup,
-		dest,
-	}):output()
-	if out and out.status and out.status.success then
-		used[backup] = true
-		return backup, nil
-	end
-	return nil, (out and out.stderr ~= "" and out.stderr) or "move failed"
+	return backup
 end
 
--- The overwritten original goes to the trash, not away for good: undo of the paste only trashes the
--- copy. Returns nil when trashed, else a note saying where the original was kept.
----@param backup string
----@return string?
-function M:trash_backup(backup)
-	local out = Command("gio"):arg({ "trash", "--", backup }):output()
-	if out and out.status and out.status.success then
-		return nil
-	end
-	return "couldn't trash the replaced file, kept it at " .. backup
-end
+-- Shell functions: is anything at this path (also a broken link)? And a rename that never replaces anything: mv -n -T
+-- looks and renames in one step, so another window can't get in between. It exits 0 or 1 when it skips, by version,
+-- but -v prints only what it did move.
+local MOVE = [[
+there() { [ -e "$1" ] || [ -L "$1" ]; }
+move() { moved=$(mv -v -n -T -- "$1" "$2") && [ -n "$moved" ]; }
+]]
 
--- Put the original back after a failed write (which already removed its own partial result).
--- Something at dest now isn't ours (made by someone else meanwhile): keep it, never rename over it.
--- Returns "" when restored, else a note saying where the original is.
----@param backup string
----@param dest string
+-- Run a script in a child of the shell yazi starts: that shell yazi kills (-9) when its terminal closes, wherever it
+-- is. The child also ignores the terminal's own signal (HUP), so it gets to its end; $PPID stays yazi. `&` and wait
+-- make sure of the child: some shells run a last ( ) themselves.
+---@param script string
 ---@return string
-function M:restore(backup, dest)
-	if not fs.cha(Url(dest)) and os.rename(backup, dest) then
-		return ""
-	end
-	return " (original left at " .. backup .. ")"
+local function to_the_end(script)
+	return "trap '' HUP\n(\n" .. MOVE .. script .. "\n) & wait $!"
 end
 
--- Shell prefix for writing a new path "$2": refuse anything already there (a dangling symlink too),
--- so a failed write can safely remove what it left behind.
-local NEW_PATH_ONLY = 'if [ -e "$2" ] || [ -L "$2" ]; then echo "$2 already exists" >&2; exit 1; fi; '
+-- "$1" goes to "$2" for an instant, to see which of the other paths are gone without it, and always comes back
+local CAN_REPLACE = to_the_end([[
+trap '' TERM
+to=$1 old=$2 why=
+shift 2
+move "$to" "$old" || exit 1
+what='a link that a pasted item goes through'
+[ -d "$old" ] && what='a folder with something inside it'
+for p; do [ -e "$p" ] || why="can't replace $what"; done
+move "$old" "$to" || why="${why:-]]
+	.. TAKEN
+	.. [[} (original left at $old)"
+[ -z "$why" ] || { printf '%s\n' "$why" >&2; exit 1; }]])
+
+-- Would replacing the folder or link `dest` take away one of `wanted`, however those are written or linked? The copy
+-- would then read it from the new dest, and trash it.
+---@param dest string
+---@param aside string
+---@param wanted string[]
+---@return string? why
+function M:cannot_replace(dest, aside, wanted)
+	for first = 1, #wanted, 400 do -- as in file_ids
+		local args = { "-c", CAN_REPLACE, "sh", dest, aside }
+		table.move(wanted, first, math.min(first + 399, #wanted), #args + 1, args)
+		local out, err = Command("sh"):arg(args):output()
+		if not out or not out.status.success then
+			local why = out and out.stderr:gsub("%s+$", "") or tostring(err)
+			return why ~= "" and why or "move failed"
+		end
+	end
+end
+
+-- Shell code around the command that writes a new file or folder "$2". It writes to "$t", a name of its own beside
+-- "$2" ("$3" and the shell's number, which no other running shell has), and that gets the real name only when it is
+-- whole and the name still free. So another window (or program) never sees half a copy under a real name, and what
+-- it makes there itself is not written over, nor removed as our leftover.
+local WRITE_NEW = [[
+t=$3$$
+fail() { chmod -R u+rwX -- "$t" 2>/dev/null; rm -rf -- "$t"; [ -z "$1" ] || printf '%s\n' "$1" >&2; exit "${2:-1}"; }
+while there "$t"; do t=$t-; done
+trap fail TERM
+]]
+-- The file an overwrite replaces ("$4" says where it goes, "" when there is none) keeps its name until here, and is
+-- under no name but "$4" only for the instant between two renames, which nothing short of a kill -9 stops. If yazi has
+-- quit meanwhile (it doesn't wait long for a paste), nobody can be told where that file went: it stays, the copy goes.
+-- Prints "trashed" or "kept" for the replaced file.
+local PLACE = [[
+
+old=$4 why=
+there "$2" || old=
+if [ -n "$old" ]; then
+	kill -0 $PPID 2>/dev/null || fail
+	trap '' TERM
+	move "$2" "$old" || { there "$old" && fail ']] .. TAKEN .. [['; fail; }
+fi
+if move "$t" "$2"; then
+	[ -z "$old" ] || { gio trash -- "$old" && echo trashed || echo kept; }
+	exit 0
+fi
+there "$2" && why=']] .. TAKEN .. [['
+[ -z "$old" ] || move "$old" "$2" || why="$why (original left at $old)"
+fail "$why"]]
 
 -- cp -a copies symlinks inside a folder as links (never follows one into a loop or a huge tree) and
 -- keeps permissions and times; -H follows the yanked path itself, so a yanked symlink (stow's are
@@ -572,33 +619,36 @@ local NEW_PATH_ONLY = 'if [ -e "$2" ] || [ -L "$2" ]; then echo "$2 already exis
 -- a read-only folder). cp also fails (exit 1) when all it couldn't do is store permissions, times
 -- or owners, as ACLs on a drive without them: that copy is complete and kept. C.UTF-8: errors in English
 -- to tell them apart, accented names still readable.
-local COPY = NEW_PATH_ONLY
-	.. [[
-e=$(LC_ALL=C.UTF-8 cp -a -H -- "$1" "$2" 2>&1) && exit 0
-[ $? = 1 ] && [ -z "$(printf '%s\n' "$e" | grep -Ev '^cp: (preserving|failed to preserve) ')" ] && [ -n "$e" ] && exit 0
-printf '%s\n' "$e" >&2
-chmod -R u+rwX -- "$2" 2>/dev/null
-rm -rf -- "$2"
-exit 1]]
+local COPY = to_the_end(WRITE_NEW .. [[
+e=$(LC_ALL=C.UTF-8 cp -a -H -- "$1" "$t" 2>&1) ||
+{ [ $? = 1 ] && [ -z "$(printf '%s\n' "$e" | grep -Ev '^cp: (preserving|failed to preserve) ')" ] && [ -n "$e" ]; } || fail "$e"]] .. PLACE)
+-- the start of those temp names: cut to 100 bytes, as some encrypted drives take names of 143 at most
+local PART = ".yazi-paste-"
 
 ---@param src string
 ---@param dest string
+---@param backup? string where a file at dest goes; without it, one there is never replaced
 ---@return boolean ok
 ---@return string? err
-function M:copy_path(src, dest)
-	local out, err = Command("sh"):arg({ "-c", COPY, "sh", src, dest }):output()
+---@return string? old what became of that file: "trashed", or "kept" at `backup`
+function M:copy_path(src, dest, backup)
+	local out, err = Command("sh"):arg({ "-c", COPY, "sh", src, dest, beside(dest, 100, PART), backup or "" }):output()
 	if err then
 		return false, tostring(err)
 	end
 	if out.status.success then
-		return true, nil
+		return true, nil, out.stdout:match("%a+")
 	end
 	local detail = (out.stderr or ""):gsub("%s+$", "")
+	if detail:find(TAKEN .. "$") then
+		return false, TAKEN
+	end
 	return false, detail ~= "" and detail or "copy failed"
 end
 
 ---@return string[]? paths
 ---@return string? err
+---@return string[]? others as in parse_uri_list
 function M:paste_linux()
 	local backend = BACKENDS[self:linux_display_server()]
 	if not backend then
@@ -617,21 +667,23 @@ function M:paste_linux()
 	if not (output and output.status.success) then
 		return {}, nil
 	end
-	return self:parse_uri_list(output.stdout), nil
+	local paths, others = self:parse_uri_list(output.stdout)
+	return paths, nil, others
 end
 
 ---@param text? string
----@return string[]
+---@return string[] paths
+---@return string[] others entries that aren't files on this machine (smb://...), as they came
 function M:parse_uri_list(text)
 	if not text or text == "" then
-		return {}
+		return {}, {}
 	end
 	local f = io.open("/proc/sys/kernel/hostname", "r")
 	local hostname = (f and f:read("*l") or ""):lower()
 	if f then
 		f:close()
 	end
-	local paths = {}
+	local paths, others = {}, {}
 	for line in text:gmatch("[^\r\n]+") do
 		if line:sub(1, 1) ~= "#" then
 			-- file:///path, file://host/path, or file:/path (no host part, as some apps write it)
@@ -650,10 +702,12 @@ function M:parse_uri_list(text)
 				end)
 				path = path:gsub("//+", "/") -- yazi takes "dir://f" for an address of its own and fails
 				table.insert(paths, path)
+			elseif line:find("%g") then -- not a blank line or a stray NUL
+				table.insert(others, line)
 			end
 		end
 	end
-	return paths
+	return paths, others
 end
 
 ---@param path string
@@ -707,22 +761,25 @@ function M:detect_clipboard_image()
 	return nil, nil, nil
 end
 
+-- `backup` and the results are as in copy_path
 ---@param backend string
 ---@param mime string
 ---@param dest string
+---@param backup? string
 ---@return boolean ok
 ---@return string? err
-function M:save_clipboard_image(backend, mime, dest)
+---@return string? old
+function M:save_clipboard_image(backend, mime, dest, backup)
 	-- -s: a read that sends nothing but exits 0 is a failure too, not an empty image
-	-- exit with the read's own code, not rm's: 124 means `timeout` cut off a frozen clipboard app
-	local cmd_str = NEW_PATH_ONLY
-		.. BACKENDS[backend].image
-		.. [[ > "$2" && [ -s "$2" ] || { e=$?; rm -f -- "$2"; exit $e; }]]
-	local _, err = self:run_command("sh", { "-c", cmd_str, "sh", mime, dest })
+	-- exit with the read's own code: 124 means `timeout` cut off a frozen clipboard app
+	local cmd_str = to_the_end(WRITE_NEW .. BACKENDS[backend].image .. [[ > "$t" && [ -s "$t" ] || fail '' $?]] .. PLACE)
+	local out, err = self:run_command("sh", { "-c", cmd_str, "sh", mime, dest, beside(dest, 100, PART), backup or "" })
 	if err and err:find("exited with code 124%f[%D]") then
 		err = NO_ANSWER
+	elseif err and err:find(TAKEN .. "$") then
+		err = TAKEN
 	end
-	return err == nil, err
+	return err == nil, err, out and out.stdout:match("%a+")
 end
 
 ---@param cwd string
@@ -749,37 +806,34 @@ function M:paste_image(cwd)
 
 	local cwd_url = Url(cwd)
 	local dest_url = cwd_url:join(filename)
+	local choice, tries = nil, 0
+	::again::
+	tries = tries + 1
 	local dest = tostring(dest_url)
 
-	local existing = fs.cha(dest_url)
 	local backup = nil
-	if existing then
-		local choice = self:ask_conflict(filename, false)
+	if fs.cha(dest_url) then
+		choice = choice or self:ask_conflict(filename, false)
 		if choice == "skip" then
 			return
 		elseif choice == "rename" then
 			dest = self:unique_name(cwd_url, filename)
 		elseif choice == "overwrite" then
-			local mv_err
-			backup, mv_err = self:move_aside(dest)
-			if not backup then
-				return self:notify_error("Cannot overwrite: " .. tostring(mv_err))
-			end
+			backup = self:backup_name(dest)
 		end
 	end
 
-	local ok, err = self:save_clipboard_image(backend, mime, dest)
-	if not ok then
-		return self:notify_error(
-			"Image paste failed: " .. tostring(err) .. (backup and self:restore(backup, dest) or "")
-		)
+	local ok, err, old = self:save_clipboard_image(backend, mime, dest, backup)
+	if err == TAKEN and tries < TRIES then
+		goto again
+	elseif not ok then
+		return self:notify_error("Image paste failed: " .. tostring(err))
 	end
-	local note = backup and self:trash_backup(backup)
-	if note then
-		self:notify_warn(filename .. ": " .. note)
+	if old == "kept" then
+		self:notify_warn(filename .. ": " .. KEPT .. backup)
 	end
 
-	self:record_paste({ dest }, (backup and not note) and { dest .. "\t" .. backup } or {})
+	self:record_paste({ dest }, old == "trashed" and { dest .. "\t" .. backup } or {})
 	ya.notify({
 		title = "Clipboard",
 		content = "Saved image: " .. (dest:match("[^/\\]+$") or filename),

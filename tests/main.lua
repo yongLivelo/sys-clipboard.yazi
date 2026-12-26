@@ -1,6 +1,6 @@
 -- Self-check for sys-clipboard.yazi's paste (runs with plain lua on a real temp dir, yazi APIs
 -- stubbed): a folder pasted into itself is refused, a file pasted where it came from is kept as
--- "name (1)", overwrite replaces and trashes the old file, a failed copy puts the original back (also a
+-- "name (1)", overwrite replaces and trashes the old file, a failed copy leaves the original in place (also a
 -- folder whose copy fails partway), a folder copies with its contents, symlinks inside a folder
 -- stay links (a yanked symlink itself is copied as what it points to), and a failed copy with nothing in the way leaves nothing behind, a folder given as ".../dir/" pastes. Copies fail for real
 -- (an unreadable source file), since the plugin copies with `cp -a`. A capital O/R with one file
@@ -111,16 +111,12 @@ _G.Command = setmetatable({ NULL = "null", PIPED = "piped" }, { __call = functio
     return self
   end
   function t:output()
-    if self.prog == "gio" then -- never the real trash: "trash" into work/.trash
-      local p = self.args[#self.args]
-      local ok = sh("mkdir -p " .. q(work .. "/.trash") .. " && mv -- " .. q(p) .. " " .. q(work .. "/.trash/") .. " 2>/dev/null")
-      return { status = { success = ok }, stdout = "", stderr = "" }
-    end
     local cmd = q(self.prog)
     for _, a in ipairs(self.args) do
       cmd = cmd .. " " .. q(tostring(a))
     end
-    local ok, _, code = os.execute((cmd_prefix or "") .. cmd .. (self.input and " <" .. q(work .. "/.stdin") or "") .. " >" .. q(work .. "/.stdout") .. " 2>" .. q(work .. "/.stderr"))
+    -- never the real trash: the scripts run `gio` too, so the fake one is always first in PATH
+    local ok, _, code = os.execute("export PATH=" .. q(work .. "/.gio") .. ":\"$PATH\"; " .. (cmd_prefix or "") .. cmd .. (self.input and " <" .. q(work .. "/.stdin") or "") .. " >" .. q(work .. "/.stdout") .. " 2>" .. q(work .. "/.stderr"))
     return { status = { success = ok == true or ok == 0, code = code }, stdout = readf(work .. "/.stdout"), stderr = readf(work .. "/.stderr") }
   end
   function t:stdout(v)
@@ -176,7 +172,10 @@ local function paste(cwd, paths, replies, kind)
   return table.concat(notes, " | ")
 end
 
-sh("rm -rf " .. q(work) .. " && mkdir -p " .. q(work))
+sh("rm -rf " .. q(work) .. " && mkdir -p " .. q(work .. "/.gio"))
+-- `gio trash -- FILE` into work/.trash
+writef(work .. "/.gio/gio", "#!/bin/sh\nmkdir -p " .. q(work .. "/.trash") .. " && mv -- \"$3\" " .. q(work .. "/.trash/") .. " 2>/dev/null\n")
+sh("chmod +x " .. q(work .. "/.gio/gio"))
 sh("mkdir -p " .. q(work .. "/yazi-config/plugins/action-history.yazi"))
 writef(work .. "/yazi-config/plugins/action-history.yazi/main.lua", "")
 
@@ -419,10 +418,10 @@ check("x (1).txt x.txt ", ls(work .. "/h"), "same name twice: no extra backup")
 sh("mkdir -p " .. q(work .. "/ci"))
 writef(work .. "/ci/z.txt", "OLD")
 local plain_copy = M.copy_path
-M.copy_path = function(self, src, dest)
-  local ok, err = plain_copy(self, src, dest)
+M.copy_path = function(...)
+  local ok, err, old = plain_copy(...)
   sh("ln " .. q(work .. "/ci/x.txt") .. " " .. q(work .. "/ci/y.txt") .. " 2>/dev/null")
-  return ok, err
+  return ok, err, old
 end
 writef(work .. "/a/z.txt", "NEWZ")
 paste(work .. "/ci", { work .. "/a/z.txt", work .. "/a/x.txt", work .. "/a/y.txt" }, { "O" })
@@ -510,20 +509,6 @@ msg = paste(work .. "/m", { work .. "/m/d/d" }, { "o" })
 check(true, msg:find("can't replace a folder with something inside it", 1, true) ~= nil, "overwrite parent of source: refused")
 check("F", readf(work .. "/m/d/d/f.txt"), "overwrite parent of source: untouched")
 check("d ", ls(work .. "/m"), "overwrite parent of source: no backup left")
-
--- 21) a failed overwrite never puts the original over a file someone else made at dest meanwhile
-writef(work .. "/b/x.txt", "OLD")
-local real_copy_path = M.copy_path
-M.copy_path = function(_, _, dest)
-  writef(dest, "THEIRS")
-  return false, "copy failed"
-end
-msg = paste(work .. "/b", { work .. "/a/x.txt" }, { "o" })
-M.copy_path = real_copy_path
-check("THEIRS", readf(work .. "/b/x.txt"), "restore race: their file kept")
-check("OLD", readf(work .. "/b/x.txt.yazi-overwrite-bak"), "restore race: original kept aside")
-check(true, msg:find("original left at", 1, true) ~= nil, "restore race: says where the original is")
-os.remove(work .. "/b/x.txt.yazi-overwrite-bak")
 
 -- 22) a name with a line break is not recorded for undo (the list is newline separated: undo would
 -- act on the pieces as paths)
@@ -705,9 +690,31 @@ check("NEW", readf(work .. "/clip/x.txt"), "clipboard file: content copied")
 os.remove(work .. "/wl.uris") -- no file list: wl-paste fails, as with an image on the clipboard
 notes, answers = {}, { "pic" }
 M:paste()
-cmd_prefix = nil
 check("Saved image: pic.png", table.concat(notes, " | "), "clipboard image: saved")
 check("IMG", readf(work .. "/clip/pic.png"), "clipboard image: content saved")
+
+-- an entry that isn't a file on this machine (a network share, another host) is named, not left out without a word;
+-- a comment, a blank line and a stray NUL are no entries
+writef(work .. "/wl.uris", "# a comment\r\nsmb://server/a%20b.txt\r\nfile://" .. work .. "/a/y.txt\r\nsftp://me@elsewhere/c\r\n"
+  .. "file://elsewhere/d\r\n \r\n\0\r\n")
+notes = {}
+M:paste()
+check("Pasted 1 file(s) | Failed to paste 3 item(s):\nsmb://server/a%20b.txt: not a local file\n"
+  .. "sftp://me@elsewhere/c: not a local file\nfile://elsewhere/d: not a local file", table.concat(notes, " | "), "not local: named, the local file pasted")
+check("NEWY", readf(work .. "/clip/y.txt"), "not local: the local file's content copied")
+-- alone, with an image on the clipboard too (a browser's, beside its web address): the image is meant
+writef(work .. "/wl.uris", "https://server/web.png\r\n")
+notes, answers = {}, { "web" }
+M:paste()
+check("Saved image: web.png", table.concat(notes, " | "), "web address with its image: the image is pasted")
+-- and without an image: named, instead of "No files or image in clipboard"
+local real_detect = M.detect_clipboard_image
+M.detect_clipboard_image = function() end
+notes = {}
+M:paste()
+M.detect_clipboard_image = real_detect
+check("Failed to paste 1 item(s):\nhttps://server/web.png: not a local file", table.concat(notes, " | "), "only an entry that isn't local: named")
+cmd_prefix = nil
 
 -- 26c) an image read cut off by `timeout` (frozen clipboard app) says the clipboard didn't answer, not
 -- "sh exited with code 1", and leaves no partial image
@@ -752,6 +759,14 @@ check(true, msg:find("Image paste failed", 1, true) ~= nil, "failed image overwr
 check("OLD", readf(work .. "/b/shot.png"), "failed image overwrite: original restored")
 check(nil, readf(work .. "/b/shot.png.yazi-overwrite-bak"), "failed image overwrite: no backup left")
 check(nil, readf(trashed), "failed image overwrite: original not trashed")
+
+-- where the old file can't go to the trash it is kept, and the message says where
+sh("chmod 555 " .. q(work .. "/.trash"))
+msg = paste_image_over("printf IMG")
+sh("chmod 755 " .. q(work .. "/.trash"))
+check(true, msg:find("kept it at " .. work .. "/b/shot.png.yazi-overwrite-bak", 1, true) ~= nil, "untrashable image overwrite: says where the old file is")
+check("IMG OLD", readf(work .. "/b/shot.png") .. " " .. tostring(readf(work .. "/b/shot.png.yazi-overwrite-bak")), "untrashable image overwrite: both there")
+os.remove(work .. "/b/shot.png.yazi-overwrite-bak")
 
 -- a read that sends nothing but exits 0 is a failed save, not an empty image
 msg = paste_image_over("exit 0")
@@ -884,6 +899,185 @@ check(true, (notes[2] or ""):find("Paste failed: .*crash") ~= nil, "crashed past
 notes = {}
 M:entry(PASTE)
 check(true, (notes[1] or ""):find("not a file or folder name", 1, true) ~= nil, "after a crashed paste: pastes again")
+
+-- 29) two yazi windows pasting into one folder at the same moment: `during` is what the other one does while this
+-- one runs `tool` (a sh script put in front of the real cp, mv or timeout)
+sh("mkdir -p " .. q(work .. "/two") .. " " .. q(work .. "/twobin"))
+local two = work .. "/two/"
+local function meanwhile(tool, during, fn)
+  writef(work .. "/twobin/" .. tool, "#!/bin/sh\ncd " .. q(two) .. "\n" .. during .. "\nPATH=/usr/bin:/bin exec " .. tool .. " \"$@\"\n")
+  sh("chmod +x " .. q(work .. "/twobin/" .. tool))
+  cmd_prefix = "PATH=" .. q(work .. "/twobin") .. ":\"$PATH\" "
+  titles = {}
+  local shown = fn()
+  cmd_prefix = nil
+  os.remove(work .. "/twobin/" .. tool)
+  return shown
+end
+local function paste_two(replies)
+  return paste(work .. "/two", { work .. "/a/x.txt" }, replies)
+end
+writef(work .. "/a/x.txt", "NEW")
+
+-- a file it makes under the same name is not written over: the question comes then, and both can stay
+msg = meanwhile("cp", "echo THEIRS >x.txt", function() return paste_two({ "r" }) end)
+check("THEIRS\n", readf(two .. "x.txt"), "name taken during the copy: their file kept")
+check("NEW", readf(two .. "x (1).txt"), "name taken during the copy: ours pasted beside it")
+check("(o)verwrite (r)ename (s)kip: x.txt exists", table.concat(titles, "|"), "name taken during the copy: asked then, once")
+check("Pasted 1 file(s)", msg, "name taken during the copy: no error")
+check("x (1).txt x.txt ", ls(two), "name taken during the copy: nothing else left")
+-- nor removed as our leftover when our copy fails
+msg = meanwhile("cp", "echo 'cp: disk full' >&2; exit 1", function() return paste(work .. "/two", { work .. "/a/y.txt" }) end)
+check("x (1).txt x.txt ", ls(two), "failed copy: nothing left")
+msg = meanwhile("cp", "echo THEIRS >y.txt; echo 'cp: disk full' >&2; exit 1", function() return paste(work .. "/two", { work .. "/a/y.txt" }) end)
+check("THEIRS\n", readf(two .. "y.txt"), "name taken during a copy that fails: their file kept")
+check(true, msg:find("disk full", 1, true) ~= nil, "name taken during a copy that fails: error shown")
+-- the same for the number a rename picked: the next one is taken, unasked
+msg = meanwhile("cp", "[ -e 'x (2).txt' ] || echo THEIRS >'x (2).txt'", function() return paste_two({ "r" }) end)
+check("THEIRS\n NEW", tostring(readf(two .. "x (2).txt")) .. " " .. tostring(readf(two .. "x (3).txt")), "new name taken during the copy: both kept")
+check(1, #titles, "new name taken during the copy: asked once")
+-- a name that is taken every time ends as an error, not as copying for ever
+msg = meanwhile("cp", "for t; do :; done; echo THEIRS >\"${t%.yazi-paste-*}\"", function() return paste_two({ "r" }) end)
+check(true, msg:find("x.txt: another file took the name meanwhile", 1, true) ~= nil, "every new name taken: an error in the end")
+sh("cd " .. q(two) .. " && rm -f 'x ('[4-9]').txt'")
+-- and for a folder: ours is not merged into theirs
+sh("mkdir -p " .. q(work .. "/one/proj"))
+writef(work .. "/one/proj/a.txt", "NEW")
+msg = meanwhile("cp", "mkdir -p proj; echo THEIRS >proj/b.txt", function() return paste(work .. "/two", { work .. "/one/proj" }, { "r" }) end)
+check("b.txt |a.txt ", ls(two .. "proj") .. "|" .. ls(two .. "proj (1)"), "folder name taken during the copy: both whole")
+
+-- while it is copied, a file or folder is not under its real name: the other window would ask about the half-made
+-- one, and "o" there left a broken folder in its place
+meanwhile("cp", "PATH=/usr/bin:/bin cp \"$@\"; ls >../two.ls; exit 0", function() return paste(work .. "/two", { work .. "/a/z.txt" }) end)
+check(nil, ("\n" .. tostring(readf(work .. "/two.ls"))):find("\nz.txt\n", 1, true), "half-made copy: not under the real name")
+check("NEWZ", readf(two .. "z.txt"), "whole copy: under the real name")
+
+-- the backup's name taken by the other window's backup (of the same file, a moment before): not replaced either,
+-- or the only copy of the original was gone for good
+writef(two .. "x.txt", "OLD")
+meanwhile("mv", "[ -e ../two.ls2 ] || { echo THEIRS >x.txt.yazi-overwrite-bak; : >../two.ls2; }", function() return paste_two({ "o", "o" }) end)
+check("THEIRS\n", readf(two .. "x.txt.yazi-overwrite-bak"), "backup's name taken meanwhile: their backup kept")
+check("NEW", readf(two .. "x.txt"), "backup's name taken meanwhile: overwritten")
+os.remove(two .. "x.txt.yazi-overwrite-bak")
+
+-- a clipboard image is not written over a file made meanwhile either
+msg = meanwhile("timeout", "[ -e pic.png ] || echo THEIRS >pic.png; printf IMG; exit 0", function()
+  notes, answers = {}, { "pic.png", "r" }
+  local real_detect = M.detect_clipboard_image
+  M.detect_clipboard_image = function()
+    return "wayland", "image/png", "png"
+  end
+  M:paste_image(work .. "/two")
+  M.detect_clipboard_image = real_detect
+  return table.concat(notes, " | ")
+end)
+check("THEIRS\n IMG", tostring(readf(two .. "pic.png")) .. " " .. tostring(readf(two .. "pic (1).png")), "image name taken meanwhile: both kept")
+check("Saved image: pic (1).png", msg, "image name taken meanwhile: says the name it got")
+
+-- 30) an overwrite leaves the old file under its own name until the new one is copied whole: yazi quitting in the
+-- middle (or a closed terminal) left it only as x.txt.yazi-overwrite-bak, with nobody told
+sh("mkdir -p " .. q(work .. "/quit"))
+local quit = work .. "/quit/"
+two = quit -- where `during` runs
+writef(quit .. "x.txt", "OLD")
+meanwhile("cp", "PATH=/usr/bin:/bin cp \"$@\"; cat x.txt >../quit.old; exit 0", function() return paste(work .. "/quit", { work .. "/a/x.txt" }, { "o" }) end)
+check("OLD NEW", tostring(readf(work .. "/quit.old")) .. " " .. readf(quit .. "x.txt"), "overwrite: the old file keeps its name until the copy is whole")
+check("x.txt ", ls(quit), "overwrite: nothing else left")
+
+-- yazi gone before the copy is whole: the old file stays, as nobody could be told where it went; the copy goes.
+-- Without an old file the copy is finished. `$PPID` of the script is yazi: here a shell that ends first
+local function until_done() -- 3 s at most
+  sh("cd " .. q(quit) .. "; for i in $(seq 30); do ls | grep -q yazi- || break; sleep 0.1; done")
+end
+local function quit_during(dest, backup)
+  meanwhile("cp", "PATH=/usr/bin:/bin cp \"$@\"; sleep 0.4; exit 0", function()
+    cmd_prefix = cmd_prefix .. "sh -c '\"$@\" & sleep 0.2' sh "
+    M:copy_path(work .. "/a/x.txt", dest, backup)
+  end)
+  until_done()
+end
+writef(quit .. "x.txt", "OLD")
+quit_during(quit .. "x.txt", quit .. "x.txt.yazi-overwrite-bak")
+check("OLD", readf(quit .. "x.txt"), "quit during an overwrite: old file still there")
+check("x.txt ", ls(quit), "quit during an overwrite: no backup, no half-made copy")
+quit_during(quit .. "new.txt")
+check("NEW", readf(quit .. "new.txt"), "quit during a copy with nothing to replace: finished")
+
+-- a closed terminal (SIGHUP to yazi and all it runs, here a process group of its own) ends neither the copy nor the
+-- shell halfway; at a logout (SIGTERM) what was copied is removed
+local function in_group(tool, during, name, replies)
+  meanwhile(tool, during, function()
+    cmd_prefix = cmd_prefix .. "setsid -w "
+    paste(work .. "/quit", { name }, replies)
+    until_done()
+  end)
+end
+in_group("cp", "kill -HUP 0", work .. "/a/y.txt")
+check("NEWY", readf(quit .. "y.txt"), "terminal closed during a copy: finished")
+in_group("cp", "PATH=/usr/bin:/bin cp \"$@\"; kill -TERM 0", work .. "/a/z.txt")
+check("new.txt x.txt y.txt ", ls(quit), "logout during a copy: nothing half-made left")
+
+-- what a killed paste left under the very name this one uses (the shell's number can come again) is not copied into
+sh("cd " .. q(quit) .. " && n=$(sh -c 'echo $$') && mkdir $(seq -f 'd.yazi-paste-%.0f' $n $((n + 2000)))")
+sh("mkdir -p " .. q(work .. "/one/d"))
+writef(work .. "/one/d/a.txt", "NEW")
+paste(work .. "/quit", { work .. "/one/d" })
+check("a.txt ", ls(quit .. "d"), "leftover of a killed paste under the same name: left alone")
+sh("cd " .. q(quit) .. " && rm d/a.txt && rmdir d d.yazi-paste-*")
+
+-- a failed copy leaves the old file alone, whatever it was: nothing to put back
+sh("mkdir -p " .. q(quit .. "proj"))
+writef(quit .. "proj/old.txt", "OLD")
+msg = meanwhile("cp", "echo 'cp: disk full' >&2; exit 1", function() return paste(work .. "/quit", { work .. "/src/proj" }, { "o" }) end)
+check("old.txt ", ls(quit .. "proj"), "failed folder overwrite: old folder untouched")
+check("new.txt proj x.txt y.txt ", ls(quit), "failed folder overwrite: nothing else left")
+check(true, msg:find("disk full", 1, true) ~= nil, "failed folder overwrite: error shown")
+
+-- the old file gone by the time the copy is whole (deleted meanwhile): pasted, with nothing replaced to record
+writef(quit .. "x.txt", "OLD")
+msg = meanwhile("cp", "rm x.txt", function() return paste(work .. "/quit", { work .. "/a/x.txt" }, { "o" }) end)
+check("Pasted 1 file(s)", msg, "old file deleted during the copy: pasted")
+check(nil, emits[#emits]:find("--replaced", 1, true), "old file deleted during the copy: nothing recorded as replaced")
+
+-- the new one can't get its name after all: the old one is put back
+msg = meanwhile("mv", "case \"$*\" in *yazi-paste*) echo 'mv: no way' >&2; exit 1;; esac", function() return paste(work .. "/quit", { work .. "/src/proj" }, { "o" }) end)
+check("old.txt ", ls(quit .. "proj"), "failed last rename: old folder put back")
+check("new.txt proj x.txt y.txt ", ls(quit), "failed last rename: nothing else left")
+check(true, msg:find("proj: mv: no way", 1, true) ~= nil, "failed last rename: error shown")
+
+-- 21) a file someone makes at dest between moving the old one aside and naming the new one is replaced by neither:
+-- the old one stays aside, and the message says where
+writef(quit .. "x.txt", "OLD")
+local AFTER_FIRST = "PATH=/usr/bin:/bin mv \"$@\"; [ -e x.txt ] || echo THEIRS >x.txt; exit 0"
+msg = meanwhile("mv", AFTER_FIRST, function() return paste(work .. "/quit", { work .. "/a/x.txt" }, { "o" }) end)
+check("THEIRS\n", readf(quit .. "x.txt"), "restore race: their file kept")
+check("OLD", readf(quit .. "x.txt.yazi-overwrite-bak"), "restore race: original kept aside")
+check(true, msg:find("original left at " .. quit .. "x.txt.yazi-overwrite-bak", 1, true) ~= nil, "restore race: says where the original is")
+check("new.txt proj x.txt x.txt.yazi-overwrite-bak y.txt ", ls(quit), "restore race: no half-made copy left")
+os.remove(quit .. "x.txt.yazi-overwrite-bak")
+
+-- a closed terminal or a logout between the two renames of an overwrite doesn't stop it there
+local RENAMED = "PATH=/usr/bin:/bin mv \"$@\"; kill -HUP 0; kill -TERM 0; exit 0"
+writef(quit .. "x.txt", "SWAPPED")
+in_group("mv", RENAMED, work .. "/a/x.txt", { "o" })
+check("NEW", readf(quit .. "x.txt"), "terminal closed during the swap: overwritten")
+check("SWAPPED", readf(work .. "/.trash/x.txt.yazi-overwrite-bak"), "terminal closed during the swap: old file in the trash")
+check("new.txt proj x.txt y.txt ", ls(quit), "terminal closed during the swap: nothing else left")
+
+-- the look whether something still to paste is behind a folder (it is moved aside for an instant): stopped there, it
+-- still puts the folder back
+in_group("mv", RENAMED, work .. "/src/proj", { "o" })
+check("old.txt ", ls(quit .. "proj"), "terminal closed while a folder is aside: put back")
+check("new.txt proj x.txt y.txt ", ls(quit), "terminal closed while a folder is aside: nothing else left")
+
+-- yazi also kills (-9) the shell it started when its terminal closes (here that leads the process group): what runs
+-- goes on, or a folder stayed aside after that look, and a finished copy under its temp name
+local KILL = "sleep 0.1; kill -9 $(ps -o pgid= -p $$) 2>/dev/null; sleep 0.1; "
+in_group("cp", "PATH=/usr/bin:/bin cp \"$@\"; " .. KILL .. "exit 0", work .. "/a/z.txt")
+check("new.txt proj x.txt y.txt z.txt ", ls(quit), "yazi kills its shell during a copy: finished")
+in_group("mv", "PATH=/usr/bin:/bin mv \"$@\"; " .. KILL .. "exit 0", work .. "/src/proj", { "o" })
+check("old.txt ", ls(quit .. "proj"), "yazi kills its shell while a folder is aside: put back")
+check("new.txt proj x.txt y.txt z.txt ", ls(quit), "yazi kills its shell while a folder is aside: nothing else left")
 
 -- without action-history installed, a paste records nothing (emitting to it would pop "Plugin load failed")
 os.remove(work .. "/yazi-config/plugins/action-history.yazi/main.lua")
